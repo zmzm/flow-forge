@@ -23,8 +23,7 @@ def build_notifier(env: Mapping[str, str] | None = None) -> Notifier:
     if not parse_bool(env.get("TELEGRAM_ENABLED", "")):
         return NullNotifier()
     settings = {
-        key: str(env.get(key, "")).strip()
-        for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")
+        key: str(env.get(key, "")).strip() for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")
     }
     missing = [name for name, value in settings.items() if not value]
     if missing:

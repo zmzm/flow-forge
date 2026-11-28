@@ -22,6 +22,16 @@ class StepConfig(_StepRequired, total=False):
     agents: list[str]
 
 
+class ToolFailure(TypedDict):
+    """Safe diagnostic metadata; timestamp is the UTC observation time."""
+
+    tool: str
+    category: str
+    message: str
+    timestamp: str
+    session_id: str | None
+
+
 class StepResult(NamedTuple):
     return_code: int
     events_summary: str

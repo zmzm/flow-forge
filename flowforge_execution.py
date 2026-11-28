@@ -92,12 +92,23 @@ class Execution:
         return []
 
     def run_task(
-        self, task_id: str, callback: pr.EventCallback = None, control: pr.RunControl | None = None
+        self,
+        task_id: str,
+        callback: pr.EventCallback = None,
+        control: pr.RunControl | None = None,
+        *,
+        fresh_session: bool = False,
     ) -> pr.RunResult:
+        """Run one task; fresh_session resumes failed work without its old conversation."""
         self.recover()
         report = preflight(self.context, task_id, comprehensive=False)
         if not report["ok"]:
             raise ConfigurationError("; ".join(report["issues"]))
+        if fresh_session:
+            rows = pr.read_tasks_jsonl(self.context.tasks_file)
+            index = pr.find_task_index(rows, task_id)
+            if index is None or rows[index].get("status") != "failed":
+                raise ConfigurationError("fresh-session requires an explicit failed task")
         started = time.monotonic()
         result = None
         error = None
@@ -112,7 +123,11 @@ class Execution:
 
         try:
             result = pr.run_selected_task(
-                task_id, callback=observe, control=control, context=self.context
+                task_id,
+                callback=observe,
+                control=control,
+                context=self.context,
+                **({"fresh_session": True} if fresh_session else {}),
             )
             return result
         except BaseException as exc:
@@ -132,6 +147,8 @@ class Execution:
                         "message": result.message if result else f"{type(error).__name__}: {error}",
                         "log_path": attempt["log_path"],
                         "session_id": result.session_id if result else row.get("session_id"),
+                        "session_strategy": attempt.get("session_strategy"),
+                        "previous_session_id": attempt.get("previous_session_id"),
                         "duration_sec": time.monotonic() - started,
                     },
                 )

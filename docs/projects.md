@@ -216,6 +216,55 @@ Automatic runs pick only `todo`; failed tasks require explicit selection. New
 projects are ungated by default; `month_gate: true` restores legacy month behavior.
 Each step has its own session; only the first resumed step may reuse the saved one,
 when its recorded step and revision still match.
+
+### Resume with a fresh session
+
+To recover a failed task without restoring its previous OpenCode conversation:
+
+```bash
+./flowforge run --project NAME --task-id TASK_ID --fresh-session
+# --project-config /absolute/path/project.json is also supported.
+```
+
+This is an explicit, single-task operation. It requires a failed task and rejects
+automatic queue selection, `--sync`, `--max-tasks` and `--max-runtime`. A stale
+`running` task may first be recovered to `failed` under the normal execution locks.
+There is no automatic fresh-session retry, project default or TUI toggle. Legacy
+entry points and ordinary runs retain their existing session behavior.
+
+Session recovery and workflow recovery are independent: the normal checkpoint
+validator still selects the first unfinished or invalid step. Valid Concept and
+Grounded checkpoints therefore skip directly to Execution. Invalid checkpoints
+rerun as usual; explicit task `run_steps` still takes precedence. Fresh mode does
+not reset the task, delete artifacts, clean the repository or discard workspace
+changes. If every checkpoint is already valid, no agent is launched.
+
+The resumed step receives no `--session` argument. Its normal agent, model,
+permissions and child environment remain in effect. Execution receives concise
+recovery guidance alongside the grounded plan and the current attempt's completion
+contract: inspect and preserve the workspace, identify completed work, finish
+remaining requirements, reassess debugging assumptions and verify the result.
+Existing artifacts and diagnostics are task data; previous logs and session
+contents are not injected. These runtime instructions do not enter workflow
+fingerprints. Successful Execution still requires the current attempt's valid
+completion report.
+
+Session events immediately persist the new ID. Until one arrives, the current
+attempt's session is null, including on spawn errors or cancellation. Existing
+history is retained; the fresh attempt also records `previous_session_id`, so an
+older queue without attempt history retains a reference to its displaced session.
+No OpenCode session is deleted. Attempt logs, `run_start` events and new history
+entries report `session_strategy`: `reuse`, `fresh_explicit`, `new_incompatible`
+(saved stage or fingerprint differs), or `new` (no reusable session).
+
+For future authorized integrations, use the existing execution lease:
+`Execution.run_task(task_id, callback=..., control=..., fresh_session=True)`.
+The lease owns locks, stale recovery, preflight and attempt history. The low-level
+`pipeline_runner.run_selected_task(..., fresh_session=True)` also supports the
+option but requires the caller to hold execution locks, as before. Both options
+default to false. Authorization remains the integration's responsibility; no
+Hermes approval or external API contract changes are included.
+
 Unique timestamp/UUID attempt logs retain the `_<task-id>.log` suffix; queues expose
 attempt_id, current session and log path during execution. A shared execution lease
 owns locks, recovery and attempt history for both CLI and TUI runs. A successful

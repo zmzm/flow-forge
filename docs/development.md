@@ -104,3 +104,7 @@ Test externally visible behavior with isolated fixtures. Include failure and
 cancellation paths when changing execution ownership. OpenCode tests use local
 fixtures and Telegram HTTP is mocked. Keep `.env`, queues, private agent prompts and
 run artifacts out of commits.
+
+New Execution reports must follow the [completion contract](execution-completion.md).
+Its runtime header is separate from the stable workflow fingerprint; see that document
+for checkpoint compatibility, agent coordination and failure semantics.

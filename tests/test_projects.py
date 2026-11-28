@@ -133,7 +133,9 @@ class ConfigurationTests(ProjectCase):
         self.assertNotIn("private-telegram-token", json.dumps(result))
 
     def test_telegram_settings_precedence_and_project_opt_out(self):
-        (self.root / "notifications.env").write_text("TELEGRAM_ENABLED=true\nTELEGRAM_CHAT_ID=123\n")
+        (self.root / "notifications.env").write_text(
+            "TELEGRAM_ENABLED=true\nTELEGRAM_CHAT_ID=123\n"
+        )
         with mock.patch.dict(os.environ, {"TELEGRAM_CHAT_ID": "456"}, clear=True):
             settings = config.notification_settings(self.root, {})
             self.assertEqual(settings["TELEGRAM_CHAT_ID"], "456")
@@ -752,9 +754,7 @@ class AdditionalContracts(ProjectCase):
         self.assertEqual(recorder.events[0][1]["project"], "one")
         self.assertEqual(recorder.events[-1][1]["project"], "one")
         messages = []
-        notifier = TelegramNotifier(
-            "123456:" + "s" * 35, "987654", transport=messages.append
-        )
+        notifier = TelegramNotifier("123456:" + "s" * 35, "987654", transport=messages.append)
         notifier.task_started(recorder.events[0][1])
         notifier.run_completed(recorder.events[-1][1])
         self.assertIn("[one]", messages[0])

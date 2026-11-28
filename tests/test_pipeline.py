@@ -16,13 +16,18 @@ from tests.support.filesystem import temporary_directory
 FAKE_OK = r"""#!/usr/bin/env python3
 import json
 import sys
+import re
 from pathlib import Path
 
 args = sys.argv[1:]
 files = [Path(args[i + 1]) for i, a in enumerate(args) if a == "--file"]
 src = files[0]
 for name in ("concept-plan.md", "grounded-plan.md", "execution.md"):
-    (src.parent / name).write_text("# " + name + "\n", encoding="utf-8")
+    content = "# " + name + "\n"
+    attempt = re.search(r"Current attempt_id: (\S+)", sys.argv[-1])
+    if name == "execution.md" and attempt:
+        content = '<!-- flowforge-completion: ' + json.dumps({"schema_version": 1, "attempt_id": attempt[1], "outcome": "success"}) + ' -->\n' + content
+    (src.parent / name).write_text(content, encoding="utf-8")
 print(json.dumps({"type": "event", "sessionID": "ses-fake"}))
 """
 
@@ -45,6 +50,7 @@ time.sleep(60)
 FAKE_ARGS = r"""#!/usr/bin/env python3
 import json
 import sys
+import re
 from pathlib import Path
 
 args_file = Path(__file__).with_suffix(".args")
@@ -54,7 +60,11 @@ args_file.write_text("\n".join(calls) + "\n", encoding="utf-8")
 files = [Path(sys.argv[i + 1]) for i, a in enumerate(sys.argv) if a == "--file"]
 src = files[0]
 for name in ("concept-plan.md", "grounded-plan.md", "execution.md"):
-    (src.parent / name).write_text("# " + name + "\n", encoding="utf-8")
+    content = "# " + name + "\n"
+    attempt = re.search(r"Current attempt_id: (\S+)", sys.argv[-1])
+    if name == "execution.md" and attempt:
+        content = '<!-- flowforge-completion: ' + json.dumps({"schema_version": 1, "attempt_id": attempt[1], "outcome": "success"}) + ' -->\n' + content
+    (src.parent / name).write_text(content, encoding="utf-8")
 print(json.dumps({"type": "event", "sessionID": "ses-%d" % len(calls)}))
 """
 

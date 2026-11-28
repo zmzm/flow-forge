@@ -73,6 +73,11 @@ def parser():
         if name == "run":
             cmd.add_argument("--sync", action="store_true")
             cmd.add_argument("--task-id")
+            cmd.add_argument(
+                "--fresh-session",
+                action="store_true",
+                help="Resume an explicit failed task without reusing its OpenCode session",
+            )
             cmd.add_argument("--max-tasks", type=int)
             cmd.add_argument("--max-runtime", type=int)
         if name == "status":
@@ -135,6 +140,13 @@ def execute(args, context) -> tuple[dict, int]:
     from flowforge_sync import sync
     from notifications import build_notifier
 
+    fresh_session = getattr(args, "fresh_session", False)
+    if fresh_session and (
+        not args.task_id or args.sync or args.max_tasks is not None or args.max_runtime is not None
+    ):
+        raise ValueError(
+            "--fresh-session requires --task-id and excludes --sync/--max-tasks/--max-runtime"
+        )
     if context.legacy:
         config = hr.batch_config_from_env(context.notification_env, args.max_tasks)
     else:
@@ -166,6 +178,7 @@ def execute(args, context) -> tuple[dict, int]:
             context=context,
             quiet=args.json,
             execution=execution,
+            fresh_session=fresh_session,
         )
         return {
             **asdict(outcome),

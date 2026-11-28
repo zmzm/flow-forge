@@ -150,9 +150,10 @@ class _RunTracker:
             self.log_path = str(event.get("log_path") or "") or None
             self.attempt_id = event.get("attempt_id")
             logger.info(
-                "Task %s started (mode=%s, steps=%s, log=%s)",
+                "Task %s started (mode=%s, session_strategy=%s, steps=%s, log=%s)",
                 self.task_id,
                 event.get("run_mode"),
+                event.get("session_strategy", "new"),
                 event.get("steps_total"),
                 self.log_path or "-",
             )
@@ -183,6 +184,8 @@ def run_batch(
     context=None,
     quiet: bool = False,
     execution=None,
+    *,
+    fresh_session: bool = False,
 ) -> BatchOutcome:
     """Process queued tasks. With task_id set, runs exactly that one task.
 
@@ -193,6 +196,8 @@ def run_batch(
     Owns execution locks unless an existing execution lease is supplied.
     Injected run_task callbacks remain a scheduling-only test seam.
     """
+    if fresh_session and not task_id:
+        raise ValueError("fresh-session requires an explicit task-id")
     if execution is not None:
         if context is not None and context != execution.context:
             raise ValueError("Batch context differs from its execution lease")
@@ -215,6 +220,7 @@ def run_batch(
                 context=context,
                 quiet=quiet,
                 execution=execution,
+                fresh_session=fresh_session,
             )
         finally:
             execution.close()
@@ -299,7 +305,11 @@ def run_batch(
         result: pr.RunResult | None = None
         failure: BaseException | None = None
         try:
-            result = run_one(task_id=selected_id, callback=tracker)
+            result = run_one(
+                task_id=selected_id,
+                callback=tracker,
+                **({"fresh_session": True} if fresh_session else {}),
+            )
         except ConfigurationError:
             raise
         except Exception as exc:

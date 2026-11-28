@@ -5,14 +5,44 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import threading
 import time
+from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 
-from flowforge_models import Event, EventCallback, StepResult
+from flowforge_models import Event, EventCallback, StepResult, ToolFailure
 
+MAX_TOOL_FAILURES = 5
+# Unknown/custom names are withheld: arbitrary event strings can contain secrets.
+SAFE_TOOL_NAMES = frozenset(
+    {
+        "bash",
+        "read",
+        "write",
+        "edit",
+        "apply_patch",
+        "glob",
+        "grep",
+        "list",
+        "task",
+        "webfetch",
+        "websearch",
+        "todowrite",
+        "todoread",
+        "question",
+        "skill",
+        "patch",
+    }
+)
+PERMISSION_REJECTION = "The user rejected permission to use this specific tool call."
+TOOL_ERROR_MESSAGES = {
+    "permission_denied": "Tool execution was rejected by OpenCode permissions.",
+    "tool_error": "OpenCode reported a tool execution error.",
+}
 GRACE_SECONDS = 10
 logger = logging.getLogger("flowforge.opencode")
 
@@ -126,6 +156,60 @@ def parse_opencode_error_from_json_events(output: str) -> str | None:
     return None
 
 
+def tool_failure_from_event(event: Event, session_id: str | None) -> ToolFailure | None:
+    """Retain only safe metadata, never tool input/output or arbitrary error text."""
+    if event.get("type") != "tool_use":
+        return None
+    part = event.get("part")
+    if not isinstance(part, dict):
+        return None
+    state = part.get("state")
+    if not isinstance(state, dict) or state.get("status") != "error":
+        return None
+    error = state.get("error")
+    permission_denied = isinstance(error, str) and error.strip() == PERMISSION_REJECTION
+    tool = part.get("tool")
+    safe_tool = tool if isinstance(tool, str) and tool in SAFE_TOOL_NAMES else "unknown"
+    safe_session = (
+        session_id
+        if isinstance(session_id, str) and re.fullmatch(r"ses[_-][A-Za-z0-9_-]{1,96}", session_id)
+        else None
+    )
+    return {
+        "tool": safe_tool,
+        "category": "permission_denied" if permission_denied else "tool_error",
+        "message": TOOL_ERROR_MESSAGES["permission_denied" if permission_denied else "tool_error"],
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "session_id": safe_session,
+    }
+
+
+def format_tool_failure_context(summary: str) -> str:
+    """Render safe summary records without copying arbitrary JSON fields into reports."""
+    failures: deque[str] = deque(maxlen=MAX_TOOL_FAILURES)
+    for line in summary.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "tool_failure":
+            continue
+        # Revalidate even synthetic summaries; never render arbitrary record values.
+        tool = event.get("tool")
+        tool = tool if isinstance(tool, str) and tool in SAFE_TOOL_NAMES else "unknown"
+        category = (
+            "permission_denied" if event.get("category") == "permission_denied" else "tool_error"
+        )
+        failures.append(
+            f"- Tool: {tool}; Category: {category}; Message: {TOOL_ERROR_MESSAGES[category]}"
+        )
+    if not failures:
+        return ""
+    return "\n\nRecent tool failures (preceding events; causation not established):\n" + "\n".join(
+        failures
+    )
+
+
 def _proc_stat_snapshot(pid: int) -> tuple[float, int] | None:
     """Best-effort (cpu_seconds, rss_bytes) for a pid; None when unavailable."""
     try:
@@ -152,7 +236,7 @@ def run_step(
     session_id: str | None = None,
     environment: dict | None = None,
 ) -> StepResult:
-    """Return exit code, session/error JSON summary, session id and timeout state."""
+    """Return exit code, bounded diagnostic JSON summary, session id and timeout state."""
 
     def emit(event: Event) -> None:
         if callback:
@@ -181,6 +265,7 @@ def run_step(
         beat_thread = None
         sid = session_id
         error_event = None
+        tool_failures: deque[ToolFailure] = deque(maxlen=MAX_TOOL_FAILURES)
 
         def expire() -> None:
             timed_out.set()
@@ -241,6 +326,9 @@ def run_step(
                 if found and found != sid:
                     sid = found
                     emit({"kind": "session", "session_id": sid})
+                failure = tool_failure_from_event(event, sid)
+                if failure:
+                    tool_failures.append(failure)
                 if event.get("type") == "error":
                     error = parse_opencode_error_from_json_events(text)
                     error_event = {
@@ -274,4 +362,5 @@ def run_step(
     summary = [json.dumps({"sessionID": sid})] if sid else []
     if error_event:
         summary.append(json.dumps(error_event))
+    summary.extend(json.dumps({"type": "tool_failure", **item}) for item in tool_failures)
     return StepResult(rc, "\n".join(summary), sid, timed_out.is_set())
