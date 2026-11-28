@@ -62,7 +62,7 @@ class ProjectCase(unittest.TestCase):
                 "FLOWFORGE_STATE_DIR": str(self.state),
                 "PROJECT_DIR": "/stale/workspace",
                 "TASKS_FILE": "/stale/queue",
-                "MATRIX_ENABLED": "false",
+                "TELEGRAM_ENABLED": "false",
             },
         )
         self.env.start()

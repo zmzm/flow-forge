@@ -46,7 +46,7 @@ batch; a configuration-error envelope does not necessarily include those outcome
 
 Run reasons: `busy`, `queue_empty`, `month_gated`, `completed` (explicit task),
 `max_tasks`, `max_runtime`, `stop_on_failure`, `configuration_error`. Check failed
-counts even when a batch stops at a limit. Failed provider delivery to Matrix is
+counts even when a batch stops at a limit. Failed provider delivery to Telegram is
 logged and never changes these task outcomes. Empty queues remain notification-quiet.
 
 Status returns counts, queue_total, busy, tasks, running and stale_running. It is

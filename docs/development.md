@@ -102,5 +102,5 @@ the event stream and JSON envelopes must preserve their documented contracts.
 
 Test externally visible behavior with isolated fixtures. Include failure and
 cancellation paths when changing execution ownership. OpenCode tests use local
-fixtures and Matrix HTTP is mocked. Keep `.env`, queues, private agent prompts and
+fixtures and Telegram HTTP is mocked. Keep `.env`, queues, private agent prompts and
 run artifacts out of commits.

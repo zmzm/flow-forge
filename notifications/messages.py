@@ -1,22 +1,14 @@
-"""Matrix notifier using the plain client-server HTTP API (no SDK)."""
+"""Shared plain-text lifecycle messages for notification providers."""
 
 from __future__ import annotations
 
-import itertools
-import json
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-from collections.abc import Callable
+from abc import abstractmethod
 from typing import Any
 
 from .base import Notifier
 
-DEFAULT_TIMEOUT_SEC = 10.0
 MAX_MESSAGE_CHARS = 2000
 MAX_ERROR_CHARS = 500
-USER_AGENT = "FlowForge/1.0"
 
 
 def format_duration(seconds: float) -> str:
@@ -38,56 +30,10 @@ def task_line(task: dict[str, Any]) -> str:
     return f"{task_id} — {title}" if title else task_id
 
 
-class MatrixNotifier(Notifier):
-    """Sends short lifecycle messages to one Matrix room via PUT /send."""
-
-    def __init__(
-        self,
-        homeserver: str,
-        room_id: str,
-        access_token: str,
-        timeout_sec: float = DEFAULT_TIMEOUT_SEC,
-        transport: Callable[[str], None] | None = None,
-    ) -> None:
-        self.homeserver = homeserver.rstrip("/")
-        self.room_id = room_id
-        self.access_token = access_token
-        self.timeout_sec = timeout_sec
-        self.transport = transport
-        self._txn_counter = itertools.count(1)
-
+class LifecycleNotifier(Notifier):
+    @abstractmethod
     def _send(self, body: str) -> None:
-        body = body[:MAX_MESSAGE_CHARS]
-        if self.transport is not None:
-            self.transport(body)
-            return
-        txn_id = f"m{int(time.time() * 1000)}-{next(self._txn_counter)}"
-        url = (
-            self.homeserver
-            + "/_matrix/client/v3/rooms/"
-            + urllib.parse.quote(self.room_id, safe="")
-            + f"/send/m.room.message/{txn_id}"
-        )
-        payload = json.dumps({"msgtype": "m.text", "body": body}, ensure_ascii=False).encode(
-            "utf-8"
-        )
-        request = urllib.request.Request(
-            url,
-            data=payload,
-            method="PUT",
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.access_token}",
-                "User-Agent": USER_AGENT,
-            },
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout_sec) as response:
-                response.read()
-        except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"Matrix homeserver returned HTTP {exc.code}") from exc
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"Matrix request failed: {exc.reason}") from exc
+        raise NotImplementedError
 
     def task_started(self, task: dict[str, Any]) -> None:
         lines = ["🔵 FlowForge task started", f"Task: {task_line(task)}"]

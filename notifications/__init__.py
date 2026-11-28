@@ -6,13 +6,13 @@ import os
 from collections.abc import Mapping
 
 from .base import Notifier, NullNotifier, SafeNotifier, parse_bool
-from .matrix import MatrixNotifier
+from .telegram import TelegramNotifier
 
 __all__ = [
     "Notifier",
     "NullNotifier",
     "SafeNotifier",
-    "MatrixNotifier",
+    "TelegramNotifier",
     "parse_bool",
     "build_notifier",
 ]
@@ -20,21 +20,20 @@ __all__ = [
 
 def build_notifier(env: Mapping[str, str] | None = None) -> Notifier:
     env = os.environ if env is None else env
-    if not parse_bool(env.get("MATRIX_ENABLED", "")):
+    if not parse_bool(env.get("TELEGRAM_ENABLED", "")):
         return NullNotifier()
     settings = {
-        "MATRIX_HOMESERVER": str(env.get("MATRIX_HOMESERVER", "")).strip(),
-        "MATRIX_ROOM_ID": str(env.get("MATRIX_ROOM_ID", "")).strip(),
-        "MATRIX_ACCESS_TOKEN": str(env.get("MATRIX_ACCESS_TOKEN", "")).strip(),
+        key: str(env.get(key, "")).strip()
+        for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")
     }
     missing = [name for name, value in settings.items() if not value]
     if missing:
-        raise ValueError("MATRIX_ENABLED is true but missing: " + ", ".join(missing))
+        raise ValueError("TELEGRAM_ENABLED is true but missing: " + ", ".join(missing))
     return SafeNotifier(
-        MatrixNotifier(
-            homeserver=settings["MATRIX_HOMESERVER"],
-            room_id=settings["MATRIX_ROOM_ID"],
-            access_token=settings["MATRIX_ACCESS_TOKEN"],
-            timeout_sec=float(env.get("MATRIX_TIMEOUT_SECONDS", "") or 10.0),
+        TelegramNotifier(
+            bot_token=settings["TELEGRAM_BOT_TOKEN"],
+            chat_id=settings["TELEGRAM_CHAT_ID"],
+            bot_id=str(env.get("TELEGRAM_BOT_ID", "")).strip() or None,
+            timeout_sec=float(env.get("TELEGRAM_TIMEOUT_SECONDS", "") or 10.0),
         )
     )

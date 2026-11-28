@@ -24,7 +24,7 @@ python3 run-task.py --task-id f2-d8 --step-timeout 7200
 # Live status of running tasks + opencode sessions (incl. subagents)
 python3 watch-task.py            # refresh loop, Ctrl-C to exit
 python3 watch-task.py --once     # single report
-python3 watch-task.py --json     # machine-readable status (consumed by the Matrix bot)
+python3 watch-task.py --json     # machine-readable status (for external status consumers)
 
 # Install UI dependencies
 python3 -m pip install -r requirements-ui.txt
@@ -59,9 +59,9 @@ Flat modules, no packaging:
 - `flowforge_inspection.py` — shared read-only OpenCode database and log inspection; status must not load executable scripts dynamically.
 - `flowforge_models.py` — shared result/event aliases, `RunResult`, `StepResult` and normalized `StepConfig`. Keep legacy runner re-exports compatible.
 - `run-task.py` — argparse CLI: `--task-id` (single task), `--max-tasks` (batch override), `--step-timeout N` (one-off per-step timeout override, `0` = unlimited). Exit codes: 0 ok / 1 task failure / 2 config error. Takes the `runs/.flowforge.lock` flock before doing work.
-- `watch-task.py` — compatibility launcher for importable `flowforge_watch.py`: running tasks from `tasks.jsonl` plus active opencode sessions (incl. `task`-tool subagents via `session.parent_id`) from `~/.local/share/opencode/opencode.db`. Falls back to title matching (`{task_id}: ...`) when a task's recorded `session_id` is stale; resolves the newest `runs/*_<task_id>.log`. `--json` (`build_status`, `schema_version` 1) is the machine-readable contract consumed by `matrix-flowforge-bot` (`../matrix-flowforge-bot`): lock state, running task (id/title/stage/duration/session), all task rows (id/title/status), queue total, and `last_failed` incl. `quota_reset_at` parsed from the run log. Change the schema only with a version bump and update the bot in lockstep.
+- `watch-task.py` — compatibility launcher for importable `flowforge_watch.py`: running tasks from `tasks.jsonl` plus active opencode sessions (incl. `task`-tool subagents via `session.parent_id`) from `~/.local/share/opencode/opencode.db`. Falls back to title matching (`{task_id}: ...`) when a task's recorded `session_id` is stale; resolves the newest `runs/*_<task_id>.log`. `--json` (`build_status`, `schema_version` 1) is the machine-readable contract used by external status consumers: lock state, running task (id/title/stage/duration/session), all task rows (id/title/status), queue total, and `last_failed` incl. `quota_reset_at` parsed from the run log. Change the schema only with a version bump and update consumers in lockstep.
 - `headless_runner.py` — batch scheduling through the shared execution lease (`FLOWFORGE_MAX_TASKS_PER_RUN`, `FLOWFORGE_STOP_ON_FAILURE`, `FLOWFORGE_MAX_RUNTIME_SECONDS`), lifecycle logging (`flowforge.runner`) and notification dispatch. Owns a lease unless supplied one. Notifications never affect task status or exit codes.
-- `notifications/` — `base.py` (`Notifier` ABC, `NullNotifier`, `SafeNotifier` that swallows+logs failures, `parse_bool`), `matrix.py` (`MatrixNotifier` over stdlib `urllib`, no SDK), `__init__.py` (`build_notifier` from `MATRIX_*` env; enabled-but-incomplete config raises ValueError -> exit 2).
+- `notifications/` — `base.py` (`Notifier` ABC, `NullNotifier`, `SafeNotifier` that swallows+logs failures, `parse_bool`), `messages.py` (shared lifecycle text), `telegram.py` (stdlib HTTP adapter, no SDK), `__init__.py` (`build_notifier` from `TELEGRAM_*` env; enabled-but-incomplete config raises ValueError -> exit 2). Telegram reuses an existing bot without polling or modifying its listener. Project notification opt-out disables Telegram delivery.
 
 Support files:
 
@@ -69,7 +69,7 @@ Support files:
 - `fake-tasks.jsonl` — user-retained queue-format example, not used by the code. Preserve it; its legacy `steps`/`step_labels` fields document older sample data and must not be restored in runtime code.
 - `assets/` — README screenshot.
 - `deploy/` — example systemd service/timer for the headless server; `docs/headless-server.md` — server deployment guide.
-- `tests/` — stdlib `unittest` suite; `_bootstrap.py` forces isolated `PROJECT_DIR`/`TASKS_FILE` before any project import; Matrix HTTP is always mocked. Shared fixtures live in `tests/support`; use absolute `tests.*` imports so package and legacy discovery both work.
+- `tests/` — stdlib `unittest` suite; `_bootstrap.py` forces isolated `PROJECT_DIR`/`TASKS_FILE` before any project import; Telegram HTTP is always mocked. Shared fixtures live in `tests/support`; use absolute `tests.*` imports so package and legacy discovery both work.
 
 ## Standalone project mode
 

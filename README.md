@@ -30,7 +30,7 @@ project settings. Imports and --help no longer require project configuration.
 | Status watcher | `python3 watch-task.py` | Monitor running tasks and OpenCode sessions, including subagents |
 | Machine-readable status | `python3 watch-task.py --json` | Expose queue and runner status to integrations |
 
-The headless runner supports batch limits, per-step timeouts, heartbeat logs, and optional Matrix notifications. Example systemd units are included for scheduled server runs. The TUI and CLI share canonical workspace/queue execution locks and the existing runs lock.
+The headless runner supports batch limits, per-step timeouts, heartbeat logs, and optional Telegram notifications. Example systemd units are included for scheduled server runs. The TUI and CLI share canonical workspace/queue execution locks and the existing runs lock.
 
 ## Quick Start
 
@@ -80,7 +80,7 @@ python3 tasks-ui.py
 python3 watch-task.py --once
 ```
 
-For scheduled execution and Matrix setup, follow the [headless server guide](docs/headless-server.md). The example [service](deploy/flowforge.service) and [timer](deploy/flowforge.timer) run a batch daily at 03:00 after you configure the installation paths and service user.
+For scheduled execution and Telegram setup, follow the [headless server guide](docs/headless-server.md). The example [service](deploy/flowforge.service) and [timer](deploy/flowforge.timer) run a batch daily at 03:00 after you configure the installation paths and service user.
 
 ## Pipeline Configuration
 
@@ -130,7 +130,7 @@ python3 run-task.py --task-id task-1 --step-timeout 0
 
 Legacy logs are stored in `runs/<timestamp>_<uuid>_<task_id>.log` by default. Quiet steps emit heartbeat lines with elapsed time and process information. Queue writes use an atomic file replacement, and execution updates merge into a freshly read queue to preserve concurrent edits.
 
-CLI exit codes: `0` for successful completion, an empty or month-gated queue, or an already-held lock; `1` for task failure; `2` for configuration/startup errors. Matrix delivery failures are logged and do not change task results or exit codes.
+CLI exit codes: `0` for successful completion, an empty or month-gated queue, or an already-held lock; `1` for task failure; `2` for configuration/startup errors. Notification delivery failures are logged and do not change task results or exit codes.
 
 ## Runtime Settings
 
@@ -145,9 +145,10 @@ CLI exit codes: `0` for successful completion, an empty or month-gated queue, or
 | `FLOWFORGE_MAX_RUNTIME_SECONDS` | `14400` | Stop starting new tasks after this duration; `0` disables the limit |
 | `FLOWFORGE_STEP_TIMEOUT_SECONDS` | `3600` | Per-step timeout; `0` disables it; CLI override: `--step-timeout` |
 | `FLOWFORGE_HEARTBEAT_SECONDS` | `30` | Heartbeat interval during quiet steps; `0` disables it |
-| `MATRIX_ENABLED` | `false` | Enable headless lifecycle notifications |
-| `MATRIX_HOMESERVER`, `MATRIX_ROOM_ID`, `MATRIX_ACCESS_TOKEN` | — | Required when Matrix notifications are enabled |
-| `MATRIX_TIMEOUT_SECONDS` | `10` | Matrix HTTP request timeout |
+| `TELEGRAM_ENABLED` | `false` | Enable headless lifecycle alerts through your existing Telegram bot |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | — | Existing bot token and numeric destination chat ID; required when Telegram is enabled |
+| `TELEGRAM_BOT_ID` | — | Optional check that the token belongs to the expected bot |
+| `TELEGRAM_TIMEOUT_SECONDS` | `10` | Telegram HTTP request timeout |
 
 The batch runtime limit lets the current task finish. The per-step timeout terminates a hung OpenCode process, escalating to SIGKILL after 10 seconds if necessary. Keep `.env`, credentials, task queues, and run logs out of version control.
 
@@ -162,7 +163,7 @@ python3 watch-task.py --json          # one machine-readable status report
 
 The text report combines queue state and logs with active OpenCode sessions, including subagents, from `~/.local/share/opencode/opencode.db`. Use `--db` to point to another database. It falls back to task-id session titles when a recorded session is stale.
 
-Legacy `watch-task.py --json` output uses schema version 1 and includes lock state, the running task and stage, task rows, queue total, and failure details (including quota reset time when found in the log). It is consumed by the separate `matrix-flowforge-bot` integration. With `--project NAME`, the watcher uses the separate [project CLI envelope](docs/hermes.md) and correlates sessions using the canonical workspace and queue.
+Legacy `watch-task.py --json` output uses schema version 1 and includes lock state, the running task and stage, task rows, queue total, and failure details (including quota reset time when found in the log). External status consumers can read this contract. With `--project NAME`, the watcher uses the separate [project CLI envelope](docs/hermes.md) and correlates sessions using the canonical workspace and queue.
 
 ## Terminal UI
 
@@ -196,10 +197,10 @@ The TUI provides a task table with status filters, task details, a live run head
 | `headless_runner.py` | Batch selection, limits, stale-task recovery, lifecycle logging, and notifications |
 | `flowforge_ui.py` / `tasks-ui.py` | Importable Textual interface and compatibility launcher |
 | `flowforge_watch.py` / `watch-task.py` | Importable status watcher and compatibility launcher |
-| `notifications/` | Notifier interface and Matrix HTTP implementation |
+| `notifications/` | Notifier interface, shared lifecycle messages and Telegram HTTP provider |
 | `deploy/` | Example systemd service and timer |
 | `docs/headless-server.md` | Server deployment and notification setup |
-| `tests/` | Standard-library unit tests with isolated queues and mocked Matrix HTTP |
+| `tests/` | Standard-library unit tests with isolated queues and mocked notification HTTP |
 | `tests/support/` | Shared project, filesystem, notification and SQLite fixtures |
 | `pyproject.toml` / `scripts/check.py` | Python quality configuration and common check command |
 

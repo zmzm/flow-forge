@@ -128,15 +128,24 @@ class ConfigurationTests(ProjectCase):
         self.assertEqual(len(config.list_projects()), 1)
 
     def test_inspection_redacts_credentials(self):
-        with mock.patch.dict(os.environ, {"MATRIX_ACCESS_TOKEN": "private-fixture-token"}):
+        with mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "private-telegram-token"}):
             result = self.invoke("project", "show", "one")
-        self.assertNotIn("private-fixture-token", json.dumps(result))
+        self.assertNotIn("private-telegram-token", json.dumps(result))
+
+    def test_telegram_settings_precedence_and_project_opt_out(self):
+        (self.root / "notifications.env").write_text("TELEGRAM_ENABLED=true\nTELEGRAM_CHAT_ID=123\n")
+        with mock.patch.dict(os.environ, {"TELEGRAM_CHAT_ID": "456"}, clear=True):
+            settings = config.notification_settings(self.root, {})
+            self.assertEqual(settings["TELEGRAM_CHAT_ID"], "456")
+            self.assertEqual(settings["TELEGRAM_ENABLED"], "true")
+            disabled = config.notification_settings(self.root, {"notifications": False})
+        self.assertEqual(disabled["TELEGRAM_ENABLED"], "false")
 
     def test_imports_and_help_without_environment_or_dotenv(self):
         env = {
             k: v
             for k, v in os.environ.items()
-            if not k.startswith(("PROJECT_", "TASKS_", "FLOWFORGE_", "MATRIX_"))
+            if not k.startswith(("PROJECT_", "TASKS_", "FLOWFORGE_", "TELEGRAM_"))
         }
         env["PYTHONPATH"] = str(ROOT)
         for name in ["pipeline_runner", "headless_runner", "flowforge_cli", "flowforge_config"]:
@@ -732,7 +741,7 @@ class AdditionalContracts(ProjectCase):
 
     def test_new_mode_notifications_include_project_and_failures_are_safe(self):
         from notifications import SafeNotifier
-        from notifications.matrix import MatrixNotifier
+        from notifications.telegram import TelegramNotifier
         from tests.support.notifiers import BreakingNotifier, RecordingNotifier
 
         self.task()
@@ -743,8 +752,8 @@ class AdditionalContracts(ProjectCase):
         self.assertEqual(recorder.events[0][1]["project"], "one")
         self.assertEqual(recorder.events[-1][1]["project"], "one")
         messages = []
-        notifier = MatrixNotifier(
-            "https://example.invalid", "!room", "token", transport=messages.append
+        notifier = TelegramNotifier(
+            "123456:" + "s" * 35, "987654", transport=messages.append
         )
         notifier.task_started(recorder.events[0][1])
         notifier.run_completed(recorder.events[-1][1])

@@ -1,0 +1,7 @@
+# systemd drop-in for an existing FlowForge service.
+# Replace this with the absolute path to the existing monitoring bot credentials.
+# Expected keys: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, optional TELEGRAM_BOT_ID.
+# No credentials are copied into this file; keep the source file private.
+[Service]
+EnvironmentFile=/home/pentagon-admin/Projects/pentagon-homelab/data/monitoring/telegram.env
+Environment=TELEGRAM_ENABLED=true

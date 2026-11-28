@@ -288,9 +288,9 @@ def dotenv(path: Path) -> dict:
 def notification_settings(root: Path, values: dict) -> dict:
     # Credentials stay in the process environment or a separate private file.
     settings = dotenv(root / "notifications.env")
-    settings.update({k: v for k, v in os.environ.items() if k.startswith("MATRIX_")})
+    settings.update({k: v for k, v in os.environ.items() if k.startswith("TELEGRAM_")})
     if values.get("notifications") is False:
-        settings["MATRIX_ENABLED"] = "false"
+        settings["TELEGRAM_ENABLED"] = "false"
     return settings
 
 

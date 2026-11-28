@@ -20,13 +20,13 @@ class RecordingNotifier:
 
 class BreakingNotifier(RecordingNotifier):
     def task_started(self, task):
-        raise RuntimeError("matrix unreachable")
+        raise RuntimeError("notification service unreachable")
 
     def task_completed(self, task, result):
-        raise RuntimeError("matrix unreachable")
+        raise RuntimeError("notification service unreachable")
 
     def task_failed(self, task, error):
-        raise RuntimeError("matrix unreachable")
+        raise RuntimeError("notification service unreachable")
 
     def run_completed(self, summary):
-        raise RuntimeError("matrix unreachable")
+        raise RuntimeError("notification service unreachable")

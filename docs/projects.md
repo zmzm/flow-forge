@@ -24,7 +24,7 @@ Defaults:
 | `~/.config/flowforge/workflows/<name>.json` | Named workflow, existing step schema |
 | `~/.config/flowforge/library/agents/` | Authoritative private Markdown agents |
 | `~/.config/flowforge/library/resources/`, `prompts/`, `skills/` | Explicitly imported resources |
-| `~/.config/flowforge/notifications.env` | Private Matrix settings; use mode 0600 |
+| `~/.config/flowforge/notifications.env` | Private Telegram settings; use mode 0600 |
 | `~/.local/state/flowforge/<id>/tasks.jsonl` | Directory-mode queue |
 | `~/.local/state/flowforge/<id>/artifacts/<task-id>/` | Stable directory-mode task artifacts |
 | `~/.local/state/flowforge/<id>/runs/` | Unique attempt logs and OpenCode snapshots |
@@ -42,7 +42,7 @@ No project is guessed; unknown names fail with exit 2. Explicit project selectio
 ignores legacy `PROJECT_DIR`, `TASKS_FILE`, `OPENCODE_BIN`, `.env` and batch/timeout
 variables. Notification credentials still come from the service environment or
 private `notifications.env`; they are never included in resolved configuration.
-Process `MATRIX_*` settings override the private file. Project `"notifications":
+Process `TELEGRAM_*` settings override the private file. Project `"notifications":
 false` disables notifications for that project.
 
 Supported JSON settings: `workspace`, `tasks_dir` or `tasks_file`, optional
@@ -249,5 +249,5 @@ Children of a correlated session are shown under that session. Unrelated session
 are omitted from project status. Unknown SQLite schemas produce an inspection issue.
 
 `watch-task.py --json` without project flags retains its original schema-version-1
-contract for matrix-flowforge-bot. `watch-task.py --project NAME --json` uses the
-new CLI envelope instead. The external bot needs no change.
+contract for external status consumers. `watch-task.py --project NAME --json` uses the
+new CLI envelope instead. External status consumers need no change.

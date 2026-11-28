@@ -2,7 +2,7 @@
 
 How to run FlowForge autonomously on a Linux home server (e.g. a Raspberry Pi 5)
 without the TUI: a systemd timer triggers `run-task.py`, which processes one or
-more queued tasks and sends Matrix notifications about the task lifecycle.
+more queued tasks and sends Telegram task lifecycle notifications.
 
 ```mermaid
 flowchart TD
@@ -12,7 +12,7 @@ flowchart TD
     Execution --> Pipeline[Pipeline planning and checkpoints]
     Pipeline --> OpenCode[OpenCode subprocess adapter]
     OpenCode --> Project[Project repository and configured MCP tools]
-    Batch --> Matrix[Matrix lifecycle notifications]
+    Batch --> Alerts[Telegram lifecycle notifications]
 ```
 
 The TUI (`python3 tasks-ui.py`) keeps working against the same `tasks.jsonl`
@@ -42,8 +42,7 @@ scheduler or daemon is needed.
 - `opencode` installed on the server and callable by the service user
 - The TUI additionally needs the pinned packages in `requirements-ui.txt`;
   install them in a virtual environment with `python -m pip install -r requirements-ui.txt`
-- Matrix notifications use the plain HTTP client-server API via `urllib` — no
-  Matrix SDK is installed
+- Telegram notifications use the HTTP API via `urllib`; no SDK is installed
 
 ## 2. Server installation
 
@@ -83,16 +82,17 @@ Required: `PROJECT_DIR` and `TASKS_FILE` (same values the TUI uses).
 | `FLOWFORGE_HEARTBEAT_SECONDS` | `30` | Emit process information while a step is quiet; `0` disables heartbeats |
 | `FLOWFORGE_RUNS_DIR` | `runs` | Directory for run logs and the lock file (relative to the working directory unless absolute) |
 | `OPENCODE_BIN` | `opencode` | Explicit path to the opencode executable |
-| `MATRIX_ENABLED` | `false` | Enable Matrix notifications |
-| `MATRIX_HOMESERVER` / `MATRIX_ROOM_ID` / `MATRIX_ACCESS_TOKEN` | — | Matrix settings (required when enabled) |
-| `MATRIX_TIMEOUT_SECONDS` | `10` | HTTP timeout for Matrix requests |
+| `TELEGRAM_ENABLED` | `false` | Enable Telegram notifications |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | — | Existing bot token and numeric destination chat ID (required when enabled) |
+| `TELEGRAM_BOT_ID` | — | Optional bot identity check against the token prefix |
+| `TELEGRAM_TIMEOUT_SECONDS` | `10` | Positive, finite Telegram request timeout |
 
 `.env` is gitignored. Never commit it or the access token.
 
 Exit codes of `run-task.py`: `0` = run completed (also when the queue is empty
 or another run holds the lock), `1` = one or more tasks failed, `2` =
 configuration/startup error (missing env, unreadable `tasks.jsonl`, unknown
-`--task-id`, Matrix enabled but misconfigured). A Matrix *delivery* failure
+`--task-id`, enabled notifications misconfigured). A notification *delivery* failure
 never changes the task result or the exit code.
 
 ## 4. OpenCode requirements
@@ -124,18 +124,39 @@ selection uses the task-id month gate; registered projects enable it only with
 `month_gate: true`. A gated batch with only future tasks exits 0 with reason
 `month_gated` and sends the corresponding run summary.
 
-## 6. Matrix setup
+## 6. Telegram setup using the existing alerts bot
 
-1. Create a Matrix account for the bot / your homeserver.
-2. Get its access token (Element: Settings → Help & About, or the login API).
-3. Invite the account to the room you want notifications in and note the room
-   id (looks like `!xxxxxxxx:example.com`; ensure the bot may post).
-4. Fill `MATRIX_HOMESERVER`, `MATRIX_ROOM_ID`, `MATRIX_ACCESS_TOKEN` in `.env`
-   and set `MATRIX_ENABLED=true`.
+Reuse the monitoring bot's `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` and optional
+`TELEGRAM_BOT_ID`. No new bot, webhook, command registration or update polling is
+needed. The monitoring bot's `/status` listener continues to own incoming updates;
+FlowForge only calls Telegram's [sendMessage API](https://core.telegram.org/bots/api#sendmessage).
+
+For manual legacy runs, set these values in the ignored `.env` and set
+`TELEGRAM_ENABLED=true`. Registered projects read
+`$FLOWFORGE_CONFIG_DIR/notifications.env` (default `~/.config/flowforge/notifications.env`)
+and let process `TELEGRAM_*` variables override that file. A project's
+`"notifications": false` disables Telegram notifications.
+
+For systemd, reuse the existing root-owned credential file directly. Copy the
+[Telegram drop-in example](../deploy/telegram-notifications.conf.example) to
+`/etc/systemd/system/flowforge@PROJECT.service.d/telegram.conf` for a registered
+project, or `flowforge.service.d/telegram.conf` for the legacy service. Replace
+the credential-file path with the absolute path on your server, then run
+`sudo systemctl daemon-reload`. The system service manager reads the credential
+file before switching to the service user, so its permissions can remain 0600.
+The next scheduled invocation picks up the settings; starting the batch service
+manually would also execute queued tasks.
+
+Incomplete enabled Telegram configuration is a startup error. Messages include project/task identity,
+task titles, durations, failure stage, a bounded error excerpt and log path when
+available. They use plain text with link previews disabled, are bounded to 2000
+characters, and leave full execution output in the local logs. Delivery errors
+are logged without raw Telegram URLs/tokens and never change pipeline results.
+There are no automatic retries after an ambiguous send failure.
 
 You will get, at most: one message per task started, one per task
 completed/failed, and one summary per scheduled run. Error messages are capped
-at 500 characters and full output stays in the server logs. If Matrix is down,
+at 500 characters and full output stays in the server logs. If the provider is down,
 FlowForge logs the failure and continues normally.
 
 ## 7. systemd service installation
@@ -182,7 +203,7 @@ journalctl -u flowforge.service --since today
 Per-task OpenCode transcripts remain in `runs/<timestamp>_<uuid>_<task_id>.log`
 (relative to the working directory) and the path is stored in each task's
 `last_run_log`. Lines are appended as they arrive, including heartbeats during quiet
-steps. Project registrations can select another runs directory. Matrix credentials
+steps. Project registrations can select another runs directory. Notification credentials
 are not added to task commands; OpenCode transcripts can contain task contents and
 upstream tool/provider output, so treat run logs as private operational data.
 
@@ -237,7 +258,7 @@ Additional safety nets:
 ## Testing this setup
 
 ```bash
-python3 scripts/check.py --stdlib-only    # compile and test; Matrix fully mocked
+python3 scripts/check.py --stdlib-only    # compile and test; notification HTTP fully mocked
 python3 run-task.py                        # manual smoke run
 sudo systemctl start flowforge.service && journalctl -u flowforge.service -f
 ```

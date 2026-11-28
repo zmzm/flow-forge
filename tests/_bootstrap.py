@@ -12,4 +12,4 @@ _PROJECT.mkdir(parents=True, exist_ok=True)
 
 os.environ["PROJECT_DIR"] = str(_PROJECT)
 os.environ["TASKS_FILE"] = str(_PROJECT / "tasks.jsonl")
-os.environ["MATRIX_ENABLED"] = "false"
+os.environ["TELEGRAM_ENABLED"] = "false"
