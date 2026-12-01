@@ -4,19 +4,19 @@
       "id": "concept",
       "label": "Business plan",
       "agent": "concept-plan",
-      "model": "zai-coding-plan/glm-5.3-flash"
+      "model": "deepseek/deepseek-flash"
     },
     {
       "id": "grounded",
       "label": "Technical plan",
       "agent": "grounded-hard",
-      "model": "zai-coding-plan/glm-5.3"
+      "model": "deepseek/deepseek-v4-pro"
     },
     {
       "id": "execution",
       "label": "Execution",
       "agent": "execution-plan",
-      "model": "zai-coding-plan/glm-5.3"
+      "model": "deepseek/deepseek-v4-pro"
     }
   ]
 }

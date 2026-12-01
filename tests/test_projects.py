@@ -513,7 +513,7 @@ class EndToEndTests(ProjectCase):
             [c["args"][c["args"].index("--agent") + 1] for c in calls[:3]], self.names[:3]
         )
         self.assertEqual(
-            calls[0]["args"][calls[0]["args"].index("--model") + 1], "zai-coding-plan/glm-5.3-flash"
+            calls[0]["args"][calls[0]["args"].index("--model") + 1], "deepseek/deepseek-flash"
         )
         self.assertFalse((self.workspace / ".opencode").exists())
 
