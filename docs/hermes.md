@@ -64,3 +64,12 @@ Legacy commands keep their environment/.env path semantics. `run-task.py --proje
 ID` delegates to the same engine/context/locks; `watch-task.py --project ID --json`
 uses this CLI status envelope. `watch-task.py --json` without project selection keeps
 the bot's legacy contract unchanged.
+
+## Gateway-managed asynchronous requests
+
+For the homelab topology, Hermes calls its approval gateway and the gateway calls
+the [native execution service API 2](execution-service.md). The service owns durable
+request/process identity; task state and results still come from native attempts.
+Telegram relay delivers approvals/results through the gateway. Hermes must not
+start a second foreground process or manipulate production queues on that path.
+The foreground CLI and its version-1 JSON envelope above remain unchanged.

@@ -450,6 +450,7 @@ def run_selected_task(
     context=None,
     *,
     fresh_session: bool = False,
+    request_id: str | None = None,
 ) -> RunResult:
     if fresh_session and not task_id:
         raise ValueError("fresh-session requires an explicit task-id")
@@ -555,6 +556,7 @@ def run_selected_task(
         {
             "status": "running",
             "attempt_id": run_id,
+            "execution_request_id": request_id,
             "last_run_log": str(log_path),
             "execution_workspace": str(project_dir),
             "execution_project": context.project_id,

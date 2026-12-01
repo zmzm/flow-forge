@@ -53,6 +53,7 @@ Flat modules, no packaging:
 
 - `tasks-ui.py` — compatibility launcher; `flowforge_ui.py` contains the importable Textual app. Tasks table + details panel + live events feed. Modal screens: `EditTaskScreen` (workflow, catalog agents + run steps), `EditStepsConfigScreen`. Runner executes in a daemon thread; events are marshaled to the UI via `call_from_thread`. CLI argument parsing and lazy UI import live in `flowforge_cli.ui_main`.
 - `pipeline_runner.py` — task/step planning, checkpoint validation, lifecycle and runner events. Retains legacy imports/wrappers for storage, workflow and OpenCode helpers.
+- `flowforge_service.py` / `flowforge_requests.py` — internal asynchronous API 2, durable request/process claims and read-only native attempt projections. See `docs/execution-service.md`; never replay accepted work or store a second copy of task progress.
 - `flowforge_execution.py` — shared CLI/TUI execution lease. Owns execution locks, stale recovery, scoped preflight and per-attempt history. Production callers execute through this module; direct engine callers must already hold execution locks.
 - `flowforge_opencode.py` — subprocess groups, termination/reaping on every exit, cancellation escalation, incremental logs and bounded session/error summaries.
 - `flowforge_workflows.py` — explicit-path workflow parsing, normalization, persistence and effective task agents.

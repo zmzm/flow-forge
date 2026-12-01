@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import time
+from typing import Any
 
 import pipeline_runner as pr
 from flowforge_config import RuntimeContext
@@ -98,6 +99,7 @@ class Execution:
         control: pr.RunControl | None = None,
         *,
         fresh_session: bool = False,
+        request_id: str | None = None,
     ) -> pr.RunResult:
         """Run one task; fresh_session resumes failed work without its old conversation."""
         self.recover()
@@ -121,13 +123,18 @@ class Execution:
             if callback:
                 callback(event)
 
+        options: dict[str, Any] = {}
+        if fresh_session:
+            options["fresh_session"] = True
+        if request_id:
+            options["request_id"] = request_id
         try:
             result = pr.run_selected_task(
                 task_id,
                 callback=observe,
                 control=control,
                 context=self.context,
-                **({"fresh_session": True} if fresh_session else {}),
+                **options,
             )
             return result
         except BaseException as exc:
@@ -143,6 +150,10 @@ class Execution:
                     task_id,
                     {
                         "attempt_id": attempt["attempt_id"],
+                        "request_id": request_id,
+                        "status": row.get("status"),
+                        "outputs": dict(row.get("outputs") or {}),
+                        "stage_id": row.get("stage_id"),
                         "ok": result.ok if result else False,
                         "message": result.message if result else f"{type(error).__name__}: {error}",
                         "log_path": attempt["log_path"],
