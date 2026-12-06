@@ -6,6 +6,12 @@ Guidance for coding agents working in this repository.
 
 FlowForge TUI is a Python terminal task manager (Textual UI) for running a multi-agent AI pipeline via `opencode` CLI. Tasks live in a `tasks.jsonl` file; each run executes pipeline steps (Business plan -> Technical plan -> Execution), streams JSON events, and persists results back to `tasks.jsonl`.
 
+Platform planning: the user selected a Mole-inspired menu-led terminal interface.
+See [the TUI direction](docs/superpowers/specs/2026-12-06-flowforge-platform-tui-direction.md)
+for navigation, workflow visibility and acceptance requirements. This describes
+planned work, not the current screen architecture. Preserve native OpenCode
+workflows and project isolation; detailed platform design remains pending FP-01/02.
+
 ## Commands
 
 ```bash

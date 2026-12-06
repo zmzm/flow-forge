@@ -180,7 +180,7 @@ or retries. Directory projects need an explicit `flowforge sync --project NAME`
 before their tasks can open; browsing never synchronizes or starts work.
 
 The other main-menu sections are marked unavailable pending FP-10. See the
-[TUI direction and acceptance requirements](https://trello.com/c/lyhdJktm)
+[TUI direction and acceptance requirements](docs/superpowers/specs/2026-12-06-flowforge-platform-tui-direction.md)
 and the [platform task board](https://trello.com/b/zYlLxIj2/flowforge-agent-platform)
 for the broader platform direction. The screenshot below shows the task view.
 Switching projects is blocked during a UI-owned run. Q stops and finalizes that

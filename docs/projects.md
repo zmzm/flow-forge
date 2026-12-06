@@ -64,7 +64,7 @@ See [central defaults](../examples/flowforge-config.json),
 
 The commands below describe the current project-scoped interface. `flowforge ui`
 opens a keyboard-led main menu and registered project selection. The broader
-[platform TUI](https://trello.com/c/lyhdJktm)
+[platform TUI](superpowers/specs/2026-12-06-flowforge-platform-tui-direction.md)
 also plans dedicated agent/run/approval/integration screens; those sections remain
 marked unavailable until FP-10.
 
