@@ -26,6 +26,7 @@ project settings. Imports and --help no longer require project configuration.
 | Interface | Command | Purpose |
 |---|---|---|
 | Headless runner | `python3 run-task.py` | Process queued tasks, manually or on a schedule |
+| Project menu | `./flowforge ui` | Choose a registered project, then open its tasks |
 | Terminal UI | `python3 tasks-ui.py` | Browse tasks, edit agents and steps, run or stop tasks, and follow live events |
 | Status watcher | `python3 watch-task.py` | Monitor running tasks and OpenCode sessions, including subagents |
 | Machine-readable status | `python3 watch-task.py --json` | Expose queue and runner status to integrations |
@@ -167,6 +168,24 @@ Legacy `watch-task.py --json` output uses schema version 1 and includes lock sta
 
 ## Terminal UI
 
+Open `./flowforge ui` for the Mole-inspired main menu → Projects → project tasks.
+Use `./flowforge ui --project NAME` or `--project-config FILE` to open tasks directly.
+`python3 tasks-ui.py` keeps its legacy environment-based startup and also accepts
+explicit project selection. The new menu requires no legacy project variables.
+
+Arrow keys select, Enter opens, Esc goes back, and `?` opens help. Returning retains
+each project's task selection, filter, scroll and event feed. Projects shows actual
+queue read access or individual errors; runtime health remains unknown. `u` refreshes
+or retries. Directory projects need an explicit `flowforge sync --project NAME`
+before their tasks can open; browsing never synchronizes or starts work.
+
+The other main-menu sections are marked unavailable pending FP-10. See the
+[TUI direction and acceptance requirements](docs/superpowers/specs/2026-12-06-flowforge-platform-tui-direction.md)
+and the [platform task board](https://trello.com/b/zYlLxIj2/flowforge-agent-platform)
+for the broader platform direction. The screenshot below shows the task view.
+Switching projects is blocked during a UI-owned run. Q stops and finalizes that
+run before exiting; background detach is not implemented by this navigation change.
+
 ![FlowForge terminal UI](assets/Screenshot.png)
 
 The TUI provides a task table with status filters, task details, a live run header, and a streaming LLM/tool/system event feed.
@@ -180,6 +199,8 @@ The TUI provides a task table with status filters, task details, a live run head
 | `f` | Cycle filter (`all/todo/running/failed/done`) |
 | `u` | Refresh table |
 | `c` | Clear events feed |
+| `Esc` | Return to Projects (blocked during an active run) |
+| `?` | Navigation help |
 | `q` | Stop and finalize an active run, then quit |
 
 ## Project Layout
@@ -196,6 +217,7 @@ The TUI provides a task table with status filters, task details, a live run head
 | `run-task.py` | Headless CLI, timeout override, locking, and exit codes |
 | `headless_runner.py` | Batch selection, limits, stale-task recovery, lifecycle logging, and notifications |
 | `flowforge_ui.py` / `tasks-ui.py` | Importable Textual interface and compatibility launcher |
+| `flowforge_navigation.py` / `flowforge_navigation_ui.py` | Read-only project overview and menu screens |
 | `flowforge_watch.py` / `watch-task.py` | Importable status watcher and compatibility launcher |
 | `notifications/` | Notifier interface, shared lifecycle messages and Telegram HTTP provider |
 | `deploy/` | Example systemd service and timer |

@@ -46,6 +46,8 @@ def output_option(parser):
 def parser():
     root = argparse.ArgumentParser(description=__doc__)
     sub = root.add_subparsers(dest="command", required=True)
+    ui = sub.add_parser("ui", help="Open the project menu or a selected project's tasks")
+    selection(ui)
     projects = sub.add_parser("project")
     project_sub = projects.add_subparsers(dest="action", required=True)
     listing = project_sub.add_parser("list")
@@ -314,6 +316,8 @@ def dispatch(args, allow_legacy=False):
 
 def main(argv=None, allow_legacy=False):
     args = parser().parse_args(argv)
+    if args.command == "ui":
+        return _launch_ui(args, menu=not (args.project or args.project_config))
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
@@ -344,30 +348,28 @@ def main(argv=None, allow_legacy=False):
 
 
 def ui_main(argv=None) -> int:
-    import argparse
-
-    from flowforge_config import resolve_context
-
     parser = argparse.ArgumentParser(description="FlowForge task UI for one selected project")
     selection(parser)
-    args = parser.parse_args(argv)
+    return _launch_ui(parser.parse_args(argv), menu=False)
+
+
+def _launch_ui(args: argparse.Namespace, *, menu: bool) -> int:
     try:
-        context = resolve_context(
-            args.project,
-            args.project_config,
-            {
-                "workspace": args.workspace,
-                "tasks_file": args.tasks_file,
-                "runs_dir": args.runs_dir,
-                "workflow_override": args.workflow,
-                "step_timeout": args.step_timeout,
-                "heartbeat": args.heartbeat,
-            },
-        )
+        overrides = {
+            "workspace": args.workspace,
+            "tasks_file": args.tasks_file,
+            "runs_dir": args.runs_dir,
+            "workflow_override": args.workflow,
+            "step_timeout": args.step_timeout,
+            "heartbeat": args.heartbeat,
+        }
+        if menu and any(value is not None for value in overrides.values()):
+            raise ValueError("Project-specific overrides require --project or --project-config")
+        context = None if menu else resolve_context(args.project, args.project_config, overrides)
         from flowforge_ui import TasksUI
 
-        TasksUI(context).run()
-    except (OSError, ValueError) as exc:
+        TasksUI(context, menu=menu).run()
+    except (OSError, ValueError, RuntimeError) as exc:
         import sys
 
         print(f"Configuration error: {exc}", file=sys.stderr)

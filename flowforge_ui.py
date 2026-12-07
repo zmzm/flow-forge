@@ -10,19 +10,22 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from rich.markup import escape
 from rich.text import Text
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, Vertical
-from textual.screen import ModalScreen
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen, Screen
 from textual.widgets import Button, DataTable, Footer, Header, Input, RichLog, Static, TextArea
 
 import pipeline_runner as runner
 from flowforge_cli import ui_main as main
+from flowforge_config import RuntimeContext
 from flowforge_execution import Execution
 from flowforge_models import StepConfig
+from flowforge_navigation import ProjectScope, project_scope
+from flowforge_navigation_ui import MainMenuScreen, NavigationHelp, ProjectsScreen
 
 FILTERS = ["all", "todo", "running", "failed", "done"]
 EVENT_TEXT_LIMIT = 2_000
@@ -227,9 +230,12 @@ class EditTaskScreen(ModalScreen[dict[str, Any] | None]):
             return "Any OpenCode agent may be selected."
         from flowforge_agents import catalog
 
-        return "Catalog: " + ", ".join(
-            item["id"] for item in catalog(self.context) if not item["issues"]
-        )
+        try:
+            return "Catalog: " + ", ".join(
+                item["id"] for item in catalog(self.context) if not item["issues"]
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            return "Catalog unavailable: " + escape(str(exc))
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id != "workflow" or not self.is_mounted or self.context is None:
@@ -250,7 +256,7 @@ class EditTaskScreen(ModalScreen[dict[str, Any] | None]):
                 + "\n"
                 + self._catalog_hint()
             )
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             self.notify(str(exc), severity="error")
 
     def action_cancel(self) -> None:
@@ -273,7 +279,7 @@ class EditTaskScreen(ModalScreen[dict[str, Any] | None]):
                 self.step_configs = self.context.steps(
                     {**self.task_data, "workflow": workflow or None}
                 )
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             self.notify(str(exc), severity="error")
             return
         raw_agents = self.query_one("#agents", Input).value
@@ -310,7 +316,7 @@ class EditTaskScreen(ModalScreen[dict[str, Any] | None]):
                 from flowforge_agents import validate_agents
 
                 validate_agents(self.context, result["agents"].values())
-        except ValueError as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             self.notify(str(exc), severity="error")
             return
         self.dismiss(result)
@@ -452,16 +458,18 @@ class EditStepsConfigScreen(ModalScreen[list[StepConfig] | None]):
         editor.text = json.dumps({"steps": steps}, ensure_ascii=False, indent=2)
 
 
-class TasksUI(App):
-    CSS = """
+class ProjectTasksScreen(Screen):
+    DEFAULT_CSS = """
     Screen {
         layout: vertical;
         background: #0a0f16;
         color: #d8e5f5;
     }
 
+    #project_path { height: 2; margin: 0 1; }
+
     #toolbar {
-        height: 1;
+        height: 2;
         margin: 0 1;
         color: #99b4d4;
     }
@@ -493,7 +501,9 @@ class TasksUI(App):
     }
 
     #events_panel {
-        height: 16;
+        height: 1fr;
+        min-height: 4;
+        max-height: 12;
         margin: 0 1;
         border: round #2f4f6e;
         background: #0b131d;
@@ -521,8 +531,22 @@ class TasksUI(App):
     }
     """
 
+    DEFAULT_CSS += """
+    #details { height: auto; }
+    ProjectTasksScreen.compact #main { layout: vertical; min-height: 7; }
+    ProjectTasksScreen.compact #table_panel {
+        width: 1fr; height: 1fr; min-height: 4; margin-right: 0;
+    }
+    ProjectTasksScreen.compact #details_panel { width: 1fr; height: 3; }
+    ProjectTasksScreen.compact #details_title { display: none; }
+    ProjectTasksScreen.compact #events_panel { height: 3; min-height: 3; }
+    ProjectTasksScreen.compact #events_header { display: none; }
+    ProjectTasksScreen.compact #events_feed { border: none; }
+    """
+
     BINDINGS = [
-        ("q", "quit", "Quit"),
+        ("q", "quit", "Quit (stop/wait)"),
+        ("escape", "back", "Back"),
         ("u", "refresh", "Refresh"),
         ("f", "cycle_filter", "Filter"),
         ("r", "run_selected", "Run"),
@@ -532,17 +556,16 @@ class TasksUI(App):
         ("c", "clear_events", "Clear Feed"),
     ]
 
-    def __init__(self, context=None) -> None:
+    def __init__(self, context: RuntimeContext) -> None:
         super().__init__()
-        if context is None:
-            from flowforge_config import legacy_context
-
-            context = legacy_context()
         self.context = context
         self.tasks: list[dict[str, Any]] = []
         self.visible_tasks: list[dict[str, Any]] = []
         self.filter_index = 0
         self.selected_index: int | None = None
+        self.read_error: str | None = None
+        self.configuration_error: str | None = None
+        self.selection_notice: str | None = None
 
         self.runner_active = False
         self.running_task_id: str | None = None
@@ -560,12 +583,16 @@ class TasksUI(App):
 
     def compose(self) -> ComposeResult:
         yield Header()
+        yield Static(
+            escape(f"Project: {self.context.project_id}\nWorkspace: {self.context.workspace}"),
+            id="project_path",
+        )
         yield Static("", id="toolbar")
 
         with Horizontal(id="main"):
             with Vertical(id="table_panel"):
                 yield DataTable(id="tasks_table")
-            with Vertical(id="details_panel"):
+            with VerticalScroll(id="details_panel"):
                 yield Static("TASK DETAILS", id="details_title")
                 yield Static("Select a task", id="details")
 
@@ -584,6 +611,15 @@ class TasksUI(App):
         self.set_interval(0.15, self._tick_spinner)
         self._load_and_render()
         self._set_status("Ready")
+
+    def on_resize(self, event) -> None:
+        self.set_class(event.size.width < 90 or event.size.height < 30, "compact")
+
+    def on_screen_resume(self) -> None:
+        self.app.sub_title = self.context.project_id
+        self._load_and_render()
+        self._set_status("Ready")
+        self.query_one("#tasks_table", DataTable).focus()
 
     def action_refresh(self) -> None:
         self._load_and_render()
@@ -616,7 +652,7 @@ class TasksUI(App):
         try:
             step_configs = self.context.steps(task)
             runner.task_agents(task, step_configs)
-        except ValueError as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             self._set_status(str(exc))
             return
 
@@ -633,7 +669,7 @@ class TasksUI(App):
             return
         try:
             lock.recover()
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             lock.close()
             self._set_status(str(exc))
             return
@@ -661,13 +697,24 @@ class TasksUI(App):
             self._push_event("[red]STOP[/red] requested by user", markup=True)
             self._set_status("Stopping run...")
 
-    async def action_quit(self) -> None:
+    def navigation_block_reason(self) -> str | None:
+        return (
+            "Run active; stop it and wait before changing projects" if self.runner_active else None
+        )
+
+    def action_back(self) -> None:
+        cast("TasksUI", self.app).navigate_back()
+
+    def action_quit(self) -> None:
+        self.request_quit()
+
+    def request_quit(self) -> None:
         if self.runner_active:
             self.quit_after_run = True
             self.action_stop_run()
             self._set_status("Stopping run before quitting...")
         else:
-            self.exit()
+            self.app.exit()
 
     def action_edit_selected(self) -> None:
         task = self._selected_task()
@@ -677,15 +724,18 @@ class TasksUI(App):
         try:
             step_configs = self.context.steps(task)
             runner.task_agents(task, step_configs)
-        except ValueError as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             self._set_status(str(exc))
             return
-        self.push_screen(EditTaskScreen(task, self.context), self._on_edit_done)
+        self.app.push_screen(EditTaskScreen(task, self.context), self._on_edit_done)
 
     def action_edit_steps_config(self) -> None:
+        if self.runner_active:
+            self._set_status("Run active; wait before editing workflow configuration")
+            return
         try:
-            self.push_screen(EditStepsConfigScreen(self.context), self._on_steps_config_done)
-        except ValueError as exc:
+            self.app.push_screen(EditStepsConfigScreen(self.context), self._on_steps_config_done)
+        except (OSError, ValueError, RuntimeError) as exc:
             self._set_status(str(exc))
 
     def _on_steps_config_done(self, result: list[StepConfig] | None) -> None:
@@ -709,7 +759,7 @@ class TasksUI(App):
 
                 validate_agents(self.context, result["agents"].values())
             self._save_edit_result(result)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             self._set_status(str(exc))
 
     def _save_edit_result(self, result: dict[str, Any]) -> None:
@@ -728,7 +778,28 @@ class TasksUI(App):
                 updates[key] = result[key]
             else:
                 remove.append(key)
-        update_task(self.context.tasks_file, task_id, updates, remove)
+        if self.context.legacy:
+            update_task(self.context.tasks_file, task_id, updates, remove)
+        else:
+            from flowforge_storage import (
+                file_transaction,
+                find_task_index,
+                read_tasks_jsonl,
+                validate_queue,
+                write_tasks_jsonl,
+            )
+
+            # Recheck under the mutation lock: the queue may have changed while editing.
+            with file_transaction(self.context.tasks_file):
+                rows = read_tasks_jsonl(self.context.tasks_file)
+                validate_queue(rows)
+                index = find_task_index(rows, task_id)
+                if index is None:
+                    raise ValueError(f"Task no longer exists: {task_id}")
+                rows[index].update(updates)
+                for key in remove:
+                    rows[index].pop(key, None)
+                write_tasks_jsonl(self.context.tasks_file, rows)
         self._load_and_render()
         self._set_status(f"Saved: {task_id}")
 
@@ -761,12 +832,12 @@ class TasksUI(App):
                 f"[bold {'green' if result.ok else 'red'}]{escape(result.message)}[/]", markup=True
             )
             if self.quit_after_run:
-                self.exit()
+                self.app.exit()
 
-        self.call_from_thread(finalize)
+        self.app.call_from_thread(finalize)
 
     def _event_from_runner(self, event: dict[str, Any]) -> None:
-        self.call_from_thread(self._handle_runner_event_ui, event)
+        self.app.call_from_thread(self._handle_runner_event_ui, event)
 
     def _handle_runner_event_ui(self, event: dict[str, Any]) -> None:
         kind = event.get("kind")
@@ -903,7 +974,30 @@ class TasksUI(App):
         self.query_one("#events_header", Static).update(hdr)
 
     def _load_and_render(self) -> None:
-        self.tasks = read_tasks(self.context.tasks_file)
+        table = self.query_one("#tasks_table", DataTable)
+        old_index = table.cursor_row
+        old_scroll = table.scroll_y
+        selected_id = (
+            self.visible_tasks[old_index].get("id")
+            if 0 <= old_index < len(self.visible_tasks)
+            else None
+        )
+        self.read_error = None
+        self.configuration_error = None
+        self.selection_notice = None
+        try:
+            self.tasks = (
+                read_tasks(self.context.tasks_file)
+                if self.context.legacy
+                else runner.read_tasks_jsonl(self.context.tasks_file)
+            )
+            if not self.context.legacy:
+                from flowforge_storage import validate_queue
+
+                validate_queue(self.tasks)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.tasks = []
+            self.read_error = f"Queue error: {exc}"
         status_filter = FILTERS[self.filter_index]
         if status_filter == "all":
             self.visible_tasks = list(self.tasks)
@@ -912,32 +1006,37 @@ class TasksUI(App):
                 t for t in self.tasks if str(t.get("status", "todo")) == status_filter
             ]
 
-        table = self.query_one("#tasks_table", DataTable)
         table.clear()
         for task in self.visible_tasks:
             try:
                 agents_text = fmt_agents(task, self.context)
-            except ValueError:
-                agents_text = "invalid agents"
+            except (OSError, ValueError, RuntimeError) as exc:
+                agents_text = "configuration unavailable"
+                self.configuration_error = f"Configuration error: {exc}"
             table.add_row(
-                str(task.get("id", "-")),
-                str(task.get("status", "todo")),
-                agents_text,
-                str(task.get("last_run_log", "-")),
+                Text(str(task.get("id", "-"))),
+                Text(str(task.get("status", "todo"))),
+                Text(agents_text),
+                Text(str(task.get("last_run_log", "-"))),
             )
 
         if self.visible_tasks:
-            idx = (
-                0
-                if self.selected_index is None
-                else min(self.selected_index, len(self.visible_tasks) - 1)
+            idx = next(
+                (i for i, task in enumerate(self.visible_tasks) if task.get("id") == selected_id),
+                min(max(old_index, 0), len(self.visible_tasks) - 1),
             )
+            if selected_id is not None and self.visible_tasks[idx].get("id") != selected_id:
+                self.selection_notice = "Previous task unavailable in this view; selection changed."
             table.move_cursor(row=idx, column=0)
+            if idx == old_index:
+                table.scroll_to(y=old_scroll, animate=False)
             self.selected_index = idx
             self._render_details(self.visible_tasks[idx])
         else:
             self.selected_index = None
-            self.query_one("#details", Static).update("No tasks in current filter")
+            self.query_one("#details", Static).update(
+                escape(self.read_error or "No tasks in current filter")
+            )
 
         self.query_one("#toolbar", Static).update(
             f"[b]{escape(self.context.project_id)}[/b] | filter: [cyan]{status_filter}[/cyan] "
@@ -945,11 +1044,17 @@ class TasksUI(App):
         )
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        row_index = event.cursor_row
+        self._select_row(event.cursor_row)
+
+    def _select_row(self, row_index: int) -> None:
         if row_index < 0 or row_index >= len(self.visible_tasks):
             return
         self.selected_index = row_index
         self._render_details(self.visible_tasks[row_index])
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if event.cursor_row == self.query_one("#tasks_table", DataTable).cursor_row:
+            self._select_row(event.cursor_row)
 
     def on_data_table_cell_highlighted(self, event: DataTable.CellHighlighted) -> None:
         row_index = event.coordinate.row
@@ -1009,7 +1114,8 @@ class TasksUI(App):
                     f"[dim]({escape(key)})[/dim]: [#ffcc8a]{escape(value)}[/#ffcc8a] "
                     f"[dim]model {escape(model)} ({escape(model_source)})[/dim]{active_marker}"
                 )
-        except ValueError as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.configuration_error = f"Configuration error: {exc}"
             agents_lines.append(f"[red]{escape(str(exc))}[/red]")
 
         text = (
@@ -1024,8 +1130,9 @@ class TasksUI(App):
         self.query_one("#details", Static).update(text)
 
     def _set_status(self, msg: str) -> None:
-        self.status_text = msg
-        self.query_one("#status", Static).update(escape(msg))
+        prefix = self.read_error or self.configuration_error or self.selection_notice
+        self.status_text = f"{prefix} · {msg}" if prefix else msg
+        self.query_one("#status", Static).update(escape(self.status_text))
 
     def _tick_spinner(self) -> None:
         if not self.runner_active or not self.running_task_id:
@@ -1033,6 +1140,111 @@ class TasksUI(App):
         frame = self.spinner_frames[self.spinner_index]
         self.spinner_index = (self.spinner_index + 1) % len(self.spinner_frames)
         self.query_one("#status", Static).update(f"{escape(self.status_text)}  {frame}")
+
+
+class TasksUI(App[None]):
+    """Navigation shell; project screens retain their own context, state and lease."""
+
+    TITLE = "FlowForge"
+    BINDINGS = [("escape", "back", "Back"), ("q", "quit", "Quit"), ("?", "help", "Help")]
+
+    def __init__(self, context: RuntimeContext | None = None, *, menu: bool = False) -> None:
+        super().__init__()
+        if context is None and not menu:
+            from flowforge_config import legacy_context
+
+            context = legacy_context()
+        self._screen_serial = 0
+        self.initial_context = context
+        self.task_screens: dict[ProjectScope, ProjectTasksScreen] = {}
+        self.main_menu = MainMenuScreen(self.open_projects)
+        self.projects_screen = ProjectsScreen(self.open_project)
+
+    def on_mount(self) -> None:
+        self.install_screen(self.main_menu, "main-menu")
+        self.install_screen(self.projects_screen, "projects")
+        self.push_screen(self.main_menu)
+        if self.initial_context is not None:
+            self.open_project(self.initial_context)
+
+    def _navigation_blocked(self) -> bool:
+        for screen in self.task_screens.values():
+            reason = screen.navigation_block_reason()
+            if reason:
+                screen._set_status(reason)
+                return True
+        return False
+
+    def open_projects(self) -> None:
+        if self._navigation_blocked() or isinstance(self.screen, ModalScreen):
+            return
+        if isinstance(self.screen, ProjectTasksScreen):
+            self.projects_screen.select_project(self.screen.context.config_file)
+            self.pop_screen()
+        if self.screen is not self.projects_screen:
+            self.push_screen(self.projects_screen)
+        self.sub_title = "Projects"
+
+    def open_project(self, context: RuntimeContext) -> None:
+        if self._navigation_blocked() or isinstance(self.screen, ModalScreen):
+            return
+        scope = project_scope(context)
+        for key, old in list(self.task_screens.items()):
+            same_config = scope.config_file is not None and key.config_file == scope.config_file
+            if (key == scope or same_config) and old.context != context:
+                # Retire by logical config identity, even when its queue/runs paths changed.
+                was_current = self.screen is old
+                if was_current:
+                    self.pop_screen()
+                self.uninstall_screen(old)
+                if not was_current and old.is_mounted:
+                    old.remove()
+                del self.task_screens[key]
+        screen = self.task_screens.get(scope)
+        if screen is None:
+            screen = ProjectTasksScreen(context)
+            self._screen_serial += 1
+            self.install_screen(screen, f"project-{self._screen_serial}")
+            self.task_screens[scope] = screen
+        if self.screen is screen:
+            return
+        if isinstance(self.screen, ProjectTasksScreen):
+            self.projects_screen.select_project(self.screen.context.config_file)
+            self.pop_screen()
+        self.push_screen(screen)
+        self.sub_title = context.project_id
+
+    def navigate_back(self) -> None:
+        if self._navigation_blocked():
+            return
+        if isinstance(self.screen, ModalScreen):
+            return
+        if isinstance(self.screen, ProjectTasksScreen):
+            self.projects_screen.select_project(self.screen.context.config_file)
+            self.pop_screen()
+            if self.screen is self.main_menu:
+                self.open_projects()
+            else:
+                self.sub_title = "Projects"
+        elif self.screen is self.projects_screen:
+            self.pop_screen()
+            self.sub_title = "Main menu"
+
+    async def action_back(self) -> None:
+        self.navigate_back()
+
+    def action_help(self) -> None:
+        if not isinstance(self.screen, ModalScreen):
+            self.push_screen(NavigationHelp())
+
+    async def action_quit(self) -> None:
+        active = next(
+            (screen for screen in self.task_screens.values() if screen.runner_active), None
+        )
+        if active is not None:
+            active.request_quit()
+        else:
+            self.exit()
 
 
 if __name__ == "__main__":

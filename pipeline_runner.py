@@ -314,9 +314,12 @@ def execution_completion_error(output_file: Path, attempt_id: str) -> str | None
     if len(first_line) > 4096 or not match:
         return "Execution completion metadata is missing or malformed"
     try:
-        metadata = json.loads(match.group(1), object_pairs_hook=_completion_object)
+        metadata = _completion_metadata(match.group(1))
     except (ValueError, RecursionError):
-        return "Execution completion metadata is malformed"
+        return (
+            "Execution completion metadata is malformed; the first line of execution.md "
+            "must contain the JSON completion marker provided in the step instructions"
+        )
     if not isinstance(metadata, dict) or set(metadata) != {
         "schema_version",
         "attempt_id",
@@ -334,6 +337,17 @@ def execution_completion_error(output_file: Path, attempt_id: str) -> str | None
     if metadata["outcome"] == "failed":
         return "Execution report explicitly declares outcome failed"
     return None
+
+
+def _completion_metadata(header: str) -> Any:
+    # Tool calls sometimes leave one or two JSON string-encoding layers in the file.
+    # Decode only those bounded layers; validate the resulting object exactly as usual.
+    for _ in range(2):
+        try:
+            return json.loads(header, object_pairs_hook=_completion_object)
+        except json.JSONDecodeError:
+            header = json.loads('"' + header + '"')
+    return json.loads(header, object_pairs_hook=_completion_object)
 
 
 def _completion_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -591,6 +605,7 @@ def run_selected_task(
         )
 
         ok = True
+        error_text = ""
         if not steps:
             if run_mode == "already_complete":
                 with log_path.open("a", encoding="utf-8") as log:
@@ -630,14 +645,16 @@ def run_selected_task(
                     attempt_id=run_id,
                 )
             ok = False
-            emit(callback, {"kind": "error", "text": "No steps selected"})
+            error_text = "No steps selected"
+            emit(callback, {"kind": "error", "text": error_text})
 
         for step_index, step in enumerate(steps):
             if not ok:
                 break
             if control and control.stop_requested:
                 ok = False
-                emit(callback, {"kind": "error", "text": "Run stopped by user"})
+                error_text = "Run stopped by user"
+                emit(callback, {"kind": "error", "text": error_text})
                 break
 
             label = str(step["label"])
@@ -674,7 +691,8 @@ def run_selected_task(
 
             if not input_file.exists():
                 ok = False
-                emit(callback, {"kind": "error", "text": f"Missing input file: {input_file}"})
+                error_text = f"Missing input file: {input_file}"
+                emit(callback, {"kind": "error", "text": error_text})
                 break
 
             input_hash = file_hash(input_file)
@@ -771,6 +789,8 @@ def run_selected_task(
                 },
             )
         if not ok:
+            with log_path.open("a", encoding="utf-8") as log:
+                log.write(f"[flowforge] {error_text}\n")
             _persist_task_update(
                 tasks_file,
                 selected_id,
@@ -795,7 +815,7 @@ def run_selected_task(
                 selected_id,
                 session_id,
                 log_path,
-                f"Task {selected_id} -> failed",
+                f"Task {selected_id} -> failed: {error_text}",
                 failed_stage,
                 run_id,
             )

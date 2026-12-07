@@ -22,6 +22,15 @@ def report(attempt_id, outcome="success", schema_version=1):
     )
 
 
+def escaped_report(attempt_id, layers=1, **kwargs):
+    header, body = report(attempt_id, **kwargs).split(" -->", 1)
+    prefix = "<!-- flowforge-completion: "
+    metadata = header.removeprefix(prefix)
+    for _ in range(layers):
+        metadata = json.dumps(metadata)[1:-1]
+    return prefix + metadata + " -->" + body
+
+
 class ExecutionCompletionTests(PipelineIntegrationTestCase):
     def prepare(self):
         self.add_task()
@@ -76,6 +85,20 @@ class ExecutionCompletionTests(PipelineIntegrationTestCase):
         self.assertEqual(before, after)
         self.assertTrue(all(pr.checkpoint_valid(row["checkpoints"][s["id"]], s) for s in after))
 
+    def test_escaped_success_report_completes_without_rewriting_artifact(self):
+        for layers in (1, 2):
+            with self.subTest(layers=layers):
+                output = self.prepare()
+                result, errors = self.execute(lambda a, layers=layers: escaped_report(a, layers))
+                self.assertTrue(result.ok)
+                self.assertEqual(errors, [])
+                row = self.task_row()
+                self.assertEqual(row["status"], "done")
+                self.assertEqual(output.read_text(), escaped_report(row["attempt_id"], layers))
+                self.assertEqual(
+                    row["checkpoints"]["execution"]["output_hash"], pr.file_hash(output)
+                )
+
     def test_invalid_reports_preserved_without_execution_checkpoint(self):
         cases = [
             (lambda a: report(a, "failed"), "explicitly declares outcome failed"),
@@ -85,6 +108,13 @@ class ExecutionCompletionTests(PipelineIntegrationTestCase):
             (lambda a: report(a, schema_version=2), "unsupported schema version"),
             (lambda a: report(a, "partial"), "unknown outcome"),
             (lambda a: report("previous-attempt"), "stale"),
+            (lambda a: escaped_report("previous-attempt", 2), "stale"),
+            (
+                lambda a: escaped_report(a, 2, outcome="failed"),
+                "explicitly declares outcome failed",
+            ),
+            (lambda a: escaped_report(a, 2, schema_version=2), "unsupported schema version"),
+            (lambda a: escaped_report(a, 3), "malformed"),
             (lambda a: '<!-- flowforge-completion: {"outcome":"success"} -->', "malformed"),
         ]
         for content, reason in cases:
@@ -101,6 +131,8 @@ class ExecutionCompletionTests(PipelineIntegrationTestCase):
                 self.assertFalse(result.ok)
                 self.assertEqual(self.task_row()["status"], "failed")
                 self.assertIn(reason, errors[0])
+                self.assertIn(errors[0], result.message)
+                self.assertIn(errors[0], result.log_path.read_text())
                 self.assertNotIn("execution", self.task_row()["checkpoints"])
                 if reason == "stale":
                     self.assertEqual(output.read_text(), stale)
@@ -173,10 +205,12 @@ class ExecutionCompletionTests(PipelineIntegrationTestCase):
             '{"nested":' + "[" * 1500 + "0" + "]" * 1500 + "}",
         ):
             with self.subTest(header=header[:80]):
-                text = "<!-- flowforge-completion: " + header + " -->\n"
-                output.write_text(text)
-                self.assertIsNotNone(pr.execution_completion_error(output, "a"))
-                self.assertEqual(output.read_text(), text)
+                for _ in range(3):
+                    text = "<!-- flowforge-completion: " + header + " -->\n"
+                    output.write_text(text)
+                    self.assertIsNotNone(pr.execution_completion_error(output, "a"))
+                    self.assertEqual(output.read_text(), text)
+                    header = json.dumps(header)[1:-1]
 
     def test_historical_checkpoints_and_done_rows_remain_compatible(self):
         output = self.prepare()
