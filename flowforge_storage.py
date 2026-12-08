@@ -56,6 +56,10 @@ def _fence_path(path: Path) -> Path:
     return queue.with_name(queue.name + ".flowforge-import-fence")
 
 
+def queue_fence_path(path: Path) -> Path:
+    return _fence_path(path)
+
+
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -73,6 +77,7 @@ def require_queue_writable(queue_path: Path) -> None:
         if (
             not isinstance(raw, dict)
             or set(raw) != {"schema_version", "manifest_locator"}
+            or type(raw["schema_version"]) is not int
             or raw["schema_version"] != 1
             or not isinstance(raw["manifest_locator"], str)
         ):
@@ -81,7 +86,11 @@ def require_queue_writable(queue_path: Path) -> None:
         if not manifest_path.is_absolute() or manifest_path != manifest_path.resolve():
             raise ValueError("invalid manifest locator")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
+        if (
+            not isinstance(manifest, dict)
+            or type(manifest.get("schema_version")) is not int
+            or manifest.get("schema_version") != 1
+        ):
             raise ValueError("unsupported manifest")
         queue_record = manifest.get("queue")
         if not isinstance(queue_record, dict):
@@ -93,6 +102,13 @@ def require_queue_writable(queue_path: Path) -> None:
             raise ValueError("missing backup")
         if _sha256(backup) != queue_record.get("original_hash"):
             raise ValueError("backup hash mismatch")
+        target_bytes = queue_record.get("target_bytes")
+        if not isinstance(target_bytes, str):
+            raise ValueError("invalid queue target blob")
+        if hashlib.sha256(target_bytes.encode("utf-8")).hexdigest() != queue_record.get(
+            "target_hash"
+        ):
+            raise ValueError("queue target hash mismatch")
         manifest_id = manifest.get("id")
         for action in ("commit", "rollback"):
             marker = (
@@ -104,6 +120,7 @@ def require_queue_writable(queue_path: Path) -> None:
                 marker_raw = json.loads(marker.read_text(encoding="utf-8"))
                 if (
                     not isinstance(marker_raw, dict)
+                    or type(marker_raw.get("schema_version")) is not int
                     or marker_raw.get("schema_version") != 1
                     or marker_raw.get("manifest_id") != manifest_id
                     or marker_raw.get("action") != action

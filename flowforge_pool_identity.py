@@ -35,6 +35,10 @@ def _identity_path(context: config.RuntimeContext) -> Path:
     return state_artifacts / "platform" / "v1" / "identity.json"
 
 
+def identity_path(context: config.RuntimeContext) -> Path:
+    return _identity_path(context)
+
+
 def read_identity(context: config.RuntimeContext) -> IdentityBinding | None:
     """Read a project identity without creating or modifying any state."""
     path = _identity_path(context)
@@ -45,6 +49,44 @@ def read_identity(context: config.RuntimeContext) -> IdentityBinding | None:
         return IdentityBinding.from_json(raw)
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
         raise IdentityConflict("invalid_identity", str(error)) from error
+
+
+def read_valid_identity(context: config.RuntimeContext) -> IdentityBinding | None:
+    """Read a binding while rejecting stale locators used as authority."""
+    records = _registered_records(context)
+    for record in records:
+        _validate_registration(record)
+    current = next(
+        (record for record in records if record.context.config_file == context.config_file),
+        None,
+    )
+    if current is None:
+        raise IdentityConflict("unregistered_project", "context is not a registered project")
+    return current.binding
+
+
+def validate_binding(context: config.RuntimeContext, binding: IdentityBinding) -> IdentityBinding:
+    """Validate an unsaved or stored binding against canonical registrations."""
+    records = _registered_records(context)
+    for record in records:
+        _validate_registration(record)
+    current = next(
+        (record for record in records if record.context.config_file == context.config_file),
+        None,
+    )
+    if current is None:
+        raise IdentityConflict("unregistered_project", "context is not a registered project")
+    if binding.project_name != context.project_id:
+        raise IdentityConflict("binding_conflict", "identity belongs to another registration")
+    if _canonical(binding.workspace) != _canonical(context.workspace):
+        raise IdentityConflict("workspace_locator_mismatch", "binding workspace does not match")
+    if _canonical(binding.queue) != _canonical(context.tasks_file):
+        raise IdentityConflict("queue_locator_mismatch", "binding queue does not match")
+    others = [record.binding for record in records if record is not current and record.binding]
+    _validate_bindings([binding, *others])
+    if current.binding is not None and current.binding != binding:
+        raise IdentityConflict("binding_mismatch", "stored identity does not match binding")
+    return binding
 
 
 def _registered_records(context: config.RuntimeContext) -> list[_RegistrationRecord]:
@@ -62,6 +104,10 @@ def _registered_records(context: config.RuntimeContext) -> list[_RegistrationRec
 
 def _canonical(path: Path) -> Path:
     return path.resolve()
+
+
+def canonical(path: Path) -> Path:
+    return _canonical(path)
 
 
 def _fresh_uuid(reserved: set[uuid.UUID]) -> uuid.UUID:
@@ -124,6 +170,28 @@ def _validate_bindings(bindings: Sequence[IdentityBinding]) -> None:
         if previous_owner is not None and previous_owner != binding:
             raise IdentityConflict("binding_conflict", "queue already has one owner")
         queue_owners[queue] = binding
+
+
+def validate_replacement(
+    context: config.RuntimeContext,
+    expected: IdentityBinding,
+    replacement: IdentityBinding,
+) -> None:
+    """CAS and canonical ownership validation for an explicit identity move."""
+    records = _registered_records(context)
+    current = next(
+        (record for record in records if record.context.config_file == context.config_file),
+        None,
+    )
+    if current is None:
+        raise IdentityConflict("unregistered_project", "context is not a registered project")
+    if current.binding != expected:
+        raise IdentityConflict("binding_mismatch", "stored identity does not match expected")
+    others = [record.binding for record in records if record is not current and record.binding]
+    for record in records:
+        if record is not current:
+            _validate_registration(record)
+    _validate_bindings([replacement, *others])
 
 
 def plan_binding(

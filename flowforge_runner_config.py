@@ -11,6 +11,8 @@ import json
 import os
 import stat
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -22,7 +24,7 @@ from flowforge_runners import StepSnapshot
 from flowforge_workflows import AGENT_ID_RE, STEP_ID_RE
 
 SUPPORTED_RUNNERS = {"opencode", "codex"}
-PLATFORM_POLICY_KEYS = {"schema_version", "overrides"}
+PLATFORM_POLICY_KEYS = {"schema_version", "overrides", "pool"}
 TASK_OVERRIDE_KEYS = {
     "runner",
     "role",
@@ -32,6 +34,14 @@ TASK_OVERRIDE_KEYS = {
     "instructions",
     "config",
 }
+
+
+@dataclass(frozen=True)
+class TaskPlatformPolicy:
+    overrides: dict[str, Any]
+    pool: dict[str, Any] | None
+
+
 CODEX_CRITICAL_CAPABILITIES = frozenset({"model", "instructions", "config", "codex_home"})
 
 
@@ -42,9 +52,13 @@ def _nonempty(value: Any, label: str) -> str:
 
 
 def _task_overrides(task: Mapping[str, Any]) -> dict[str, Any]:
+    return decode_task_platform_policy(task).overrides
+
+
+def decode_task_platform_policy(task: Mapping[str, Any]) -> TaskPlatformPolicy:
     policy = task.get("platform_policy")
     if policy is None:
-        return {}
+        return TaskPlatformPolicy(overrides={}, pool=None)
     if not isinstance(policy, Mapping):
         raise ValueError("Task platform_policy must be an object")
     unknown_policy = set(policy) - PLATFORM_POLICY_KEYS
@@ -53,6 +67,15 @@ def _task_overrides(task: Mapping[str, Any]) -> dict[str, Any]:
     version = policy.get("schema_version")
     if type(version) is not int or version != 1:
         raise ValueError("platform_policy schema_version must be 1")
+    platform_version = task.get("platform_schema_version")
+    if platform_version is not None:
+        if type(platform_version) is not int or platform_version != 1:
+            raise ValueError("platform_schema_version must be 1")
+    pool = policy.get("pool")
+    if pool is not None and not isinstance(pool, Mapping):
+        raise ValueError("platform_policy pool must be an object")
+    if pool is not None and platform_version is None:
+        raise ValueError("platform_policy pool requires platform_schema_version")
     overrides = policy.get("overrides", {})
     if not isinstance(overrides, Mapping):
         raise ValueError("platform_policy overrides must be an object")
@@ -92,6 +115,19 @@ def _task_overrides(task: Mapping[str, Any]) -> dict[str, Any]:
         result[key] = paths
     if "agents" in result and not isinstance(result["agents"], Mapping):
         raise ValueError("platform policy agents must be an object")
+    return TaskPlatformPolicy(overrides=result, pool=deepcopy(dict(pool)) if pool else None)
+
+
+def encode_task_platform_policy(
+    overrides: Mapping[str, Any], pool: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    if not isinstance(overrides, Mapping):
+        raise ValueError("platform_policy overrides must be an object")
+    if pool is not None and not isinstance(pool, Mapping):
+        raise ValueError("platform_policy pool must be an object")
+    result: dict[str, Any] = {"schema_version": 1, "overrides": deepcopy(dict(overrides))}
+    if pool is not None:
+        result["pool"] = deepcopy(dict(pool))
     return result
 
 

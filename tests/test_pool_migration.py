@@ -17,6 +17,7 @@ from tests import _bootstrap as _bootstrap
 import flowforge_config as config
 import flowforge_pool_identity as identity
 import flowforge_pool_models as models
+import flowforge_runner_config as runner_config
 import flowforge_storage as storage
 import flowforge_sync as discovery
 from tests.support.projects import ProjectCase
@@ -84,6 +85,229 @@ def migration_module():
 
 
 class ImportTests(PoolMigrationCase):
+    def test_import_preserves_runner_overrides_and_resolve_step(self):
+        migration = migration_module()
+        self.task()
+        self.task("b")
+        discovery.sync(self.context)
+        discovery.sync(self.context)
+        rows = self.rows()
+        rows[0]["platform_policy"] = {
+            "schema_version": 1,
+            "overrides": {"model": "fixture/override"},
+        }
+        storage.write_tasks_jsonl(self.context.tasks_file, rows)
+
+        migration.apply_import(self.context, actor="tester")
+        imported = self.rows()
+        with_override, without_override = imported
+        self.assertEqual(
+            with_override["platform_policy"],
+            {
+                "schema_version": 1,
+                "overrides": {"model": "fixture/override"},
+                "pool": with_override["platform_policy"]["pool"],
+            },
+        )
+        self.assertEqual(
+            without_override["platform_policy"],
+            {
+                "schema_version": 1,
+                "overrides": {},
+                "pool": without_override["platform_policy"]["pool"],
+            },
+        )
+
+        step = {"id": "execution", "label": "Execution", "agent": "execution-plan"}
+        overridden = runner_config.resolve_step(self.context, with_override, step)
+        plain = runner_config.resolve_step(self.context, without_override, step)
+        self.assertEqual(overridden.model, "fixture/override")
+        self.assertEqual(plain.model, "fixture/execution-plan")
+
+    def test_policy_codec_round_trips_acceptance_and_rejects_boolean_versions(self):
+        migration = migration_module()
+        acceptance = migration.TaskAcceptance(
+            decision_id="decision-1",
+            task_revision=2,
+            criteria_digest="a" * 64,
+        )
+        policy = migration.TaskPolicy(revision=2, acceptance=acceptance)
+        self.assertEqual(migration.TaskPolicy.from_json(policy.to_json()), policy)
+
+        task = {
+            "platform_schema_version": True,
+            "platform_policy": {"schema_version": 1, "pool": policy.to_json()},
+        }
+        with self.assertRaises(ValueError):
+            runner_config.resolve_step(self.context, task, {"id": "s", "label": "S"})
+        task = {
+            "platform_schema_version": 1,
+            "platform_policy": {"schema_version": True, "pool": policy.to_json()},
+        }
+        with self.assertRaises(ValueError):
+            runner_config.resolve_step(self.context, task, {"id": "s", "label": "S"})
+
+    def test_manifest_blob_tampering_prevents_any_recovery_overwrite(self):
+        migration = migration_module()
+        self.history_row()
+        binding = identity.plan_binding(self.context)
+        storage.atomic_json(self.identity_path, binding.to_json())
+        original_queue = self.queue_bytes()
+        original_identity = self.identity_path.read_bytes()
+
+        def crash_after_fence(context, manifest):
+            original_publish(context, manifest)
+            raise RuntimeError("crash after durable intent")
+
+        original_publish = migration._publish_fence
+        with mock.patch.object(migration, "_publish_fence", side_effect=crash_after_fence):
+            with self.assertRaisesRegex(RuntimeError, "crash after durable intent"):
+                migration.apply_import(self.context, actor="tester")
+
+        manifest = migration._load_manifest_from_fence(self.context)
+        manifest_path = migration._manifest_path(self.context, str(manifest["id"]))
+        queue_record = manifest["queue"]
+        identity_record = manifest["identity"]
+        assert isinstance(queue_record, dict) and isinstance(identity_record, dict)
+        queue_backup = Path(str(queue_record["backup_locator"]))
+        identity_backup = Path(str(identity_record["backup_locator"]))
+        original_queue_backup = queue_backup.read_bytes()
+        original_identity_backup = identity_backup.read_bytes()
+        original_manifest = json.loads(json.dumps(manifest))
+        cases = {
+            "queue_target": lambda: queue_record.update(
+                target_bytes=queue_record["target_bytes"] + " "
+            ),
+            "identity_target": lambda: identity_record.update(
+                target_bytes=identity_record["target_bytes"] + " "
+            ),
+            "queue_backup": lambda: Path(str(queue_record["backup_locator"])).write_text(
+                "tampered", encoding="utf-8"
+            ),
+            "identity_backup": lambda: Path(str(identity_record["backup_locator"])).write_text(
+                "tampered", encoding="utf-8"
+            ),
+        }
+        for label, tamper in cases.items():
+            with self.subTest(label):
+                self.context.tasks_file.write_bytes(original_queue)
+                self.identity_path.write_bytes(original_identity)
+                storage.atomic_json(manifest_path, original_manifest)
+                queue_backup.write_bytes(original_queue_backup)
+                identity_backup.write_bytes(original_identity_backup)
+                manifest = migration._load_manifest_from_fence(self.context)
+                queue_record = manifest["queue"]
+                identity_record = manifest["identity"]
+                assert isinstance(queue_record, dict) and isinstance(identity_record, dict)
+                tamper()
+                storage.atomic_json(manifest_path, manifest)
+                with self.assertRaisesRegex(ValueError, "manifest hash mismatch") as raised:
+                    migration.recover_import(self.context, action="resume", actor="recovery")
+                self.assertEqual(raised.exception.reason, "manifest_hash_mismatch")
+                self.assertEqual(self.queue_bytes(), original_queue)
+                self.assertEqual(self.identity_path.read_bytes(), original_identity)
+
+    def test_stale_identity_is_rejected_as_authority(self):
+        migration = migration_module()
+        self.history_row()
+        migration.apply_import(self.context, actor="tester")
+        config_data = config.read_object(self.context.config_file)
+        config_data.pop("tasks_dir", None)
+        moved_inbox = self.base / "moved-inbox"
+        moved_inbox.mkdir()
+        config_data["workspace"] = str(self.base / "moved-workspace")
+        config_data["tasks_dir"] = str(moved_inbox)
+        config_data["tasks_file"] = str(self.base / "moved-queue.jsonl")
+        self.base.joinpath("moved-queue.jsonl").write_bytes(self.queue_bytes())
+        storage.atomic_json(self.context.config_file, config_data)
+        moved_context = config.resolve_context("one")
+
+        self.task("new-source")
+        with self.assertRaisesRegex(ValueError, "identity") as raised:
+            discovery.sync(moved_context)
+        self.assertEqual(raised.exception.reason, "stale_identity")
+
+    def test_rebind_validates_workspace_ownership_and_destination_refs(self):
+        migration = migration_module()
+        self.history_row()
+        migration.apply_import(self.context, actor="tester")
+        old = identity.read_identity(self.context)
+
+        moved_workspace = self.base / "moved-workspace"
+        moved_workspace.mkdir()
+        moved_queue = self.base / "moved-queue.jsonl"
+        moved_queue.write_bytes(self.queue_bytes())
+        self.register("other", moved_workspace, tasks_file=self.base / "other.jsonl")
+        other_queue = self.base / "other.jsonl"
+        other_queue.write_text(json.dumps({"id": "other", "task_file": "other"}) + "\n")
+        other_context = config.resolve_context("other")
+        migration.apply_import(other_context, actor="tester")
+
+        config_data = config.read_object(self.context.config_file)
+        config_data.pop("tasks_dir", None)
+        config_data["workspace"] = str(moved_workspace)
+        config_data["tasks_file"] = str(moved_queue)
+        storage.atomic_json(self.context.config_file, config_data)
+        moved_context = config.resolve_context("one")
+
+        with self.assertRaisesRegex(ValueError, "workspace") as raised:
+            migration.rebind_identity(moved_context, expected=old, actor="operator", reason="move")
+        self.assertEqual(raised.exception.reason, "binding_conflict")
+
+    def test_policy_cas_requires_execution_lease_and_preserves_native_progress(self):
+        migration = migration_module()
+        self.history_row()
+        migration.apply_import(self.context, actor="tester")
+        binding = identity.read_identity(self.context)
+        local_id = str(self.rows()[0]["id"])
+        task = binding.task_ref(local_id)
+        patch = migration.TaskPolicyPatch(profile=migration.TaskProfile("review", 1))
+        lease = storage.acquire_execution(self.context)
+        self.assertIsNotNone(lease)
+        try:
+            with self.assertRaisesRegex(ValueError, "execution busy"):
+                migration.update_task_policy(
+                    self.context,
+                    task,
+                    expected_revision=1,
+                    patch=patch,
+                    actor="editor",
+                    reason="blocked",
+                )
+        finally:
+            lease.close()
+
+        storage.update_task(
+            self.context.tasks_file,
+            local_id,
+            {"status": "done", "stage": "execution", "latest_native": {"attempt": "attempt-1"}},
+        )
+        updated = migration.update_task_policy(
+            self.context,
+            task,
+            expected_revision=1,
+            patch=patch,
+            actor="editor",
+            reason="dependency edit",
+        )
+        self.assertEqual(updated.revision, 2)
+        row = self.rows()[0]
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(row["stage"], "execution")
+        self.assertEqual(row["latest_native"], {"attempt": "attempt-1"})
+
+    def test_invalid_legacy_source_hash_is_sanitized_without_erasing_native_data(self):
+        migration = migration_module()
+        self.history_row()
+        row = self.rows()[0]
+        row["source_hash"] = "not-a-digest"
+        storage.write_tasks_jsonl(self.context.tasks_file, [row])
+
+        migration.apply_import(self.context, actor="tester")
+        imported = self.rows()[0]
+        self.assertEqual(imported["source_hash"], "not-a-digest")
+        self.assertIsNone(migration.read_task_policy(self.context, imported).source_hash)
+
     def test_dry_run_and_repeat_import(self):
         migration = migration_module()
         original = self.history_row()
@@ -107,7 +331,7 @@ class ImportTests(PoolMigrationCase):
         self.assertEqual(report.attempt_count, 1)
         self.assertEqual(report.reason, "completed")
         self.assertIsInstance(UUID(report.manifest_id), UUID)
-        self.assertFalse(migration._fence_path(self.context.tasks_file).exists())
+        self.assertFalse(storage.queue_fence_path(self.context.tasks_file).exists())
 
         binding = identity.read_identity(self.context)
         row = self.rows()[0]
@@ -116,8 +340,7 @@ class ImportTests(PoolMigrationCase):
         self.assertEqual(
             models.TaskRef.from_json(row["platform_task_ref"]), binding.task_ref(local_id)
         )
-        policy = row["platform_policy"]
-        self.assertEqual(policy["schema_version"], 1)
+        policy = row["platform_policy"]["pool"]
         self.assertEqual(policy["revision"], 1)
         self.assertEqual(policy["dependencies"], [])
         self.assertNotIn("profile", policy)
@@ -167,7 +390,7 @@ class ImportTests(PoolMigrationCase):
                     with self.assertRaisesRegex(RuntimeError, "crash after"):
                         migration.apply_import(self.context, actor="tester")
 
-                fence = migration._fence_path(self.context.tasks_file)
+                fence = storage.queue_fence_path(self.context.tasks_file)
                 self.assertTrue(fence.is_file())
                 manifest = migration._load_manifest_from_fence(self.context)
                 reservation_ids.update(migration._manifest_uuids(manifest))
@@ -176,7 +399,7 @@ class ImportTests(PoolMigrationCase):
                 self.assertEqual(report.state, "imported")
                 self.assertFalse(fence.exists())
                 row = self.rows()[0]
-                self.assertEqual(row["platform_policy"]["revision"], 1)
+                self.assertEqual(row["platform_policy"]["pool"]["revision"], 1)
                 self.assertEqual(
                     row["history"][0]["platform_run_ref"]["run_id"],
                     manifest["runs"]["attempt-1"]["run_id"],
@@ -195,7 +418,7 @@ class ImportTests(PoolMigrationCase):
             with self.assertRaisesRegex(RuntimeError, "crash after"):
                 migration.apply_import(self.context, actor="tester")
 
-        fence = migration._fence_path(self.context.tasks_file)
+        fence = storage.queue_fence_path(self.context.tasks_file)
         manifest = migration._load_manifest_from_fence(self.context)
         reservation_ids.update(migration._manifest_uuids(manifest))
         rollback = migration.recover_import(self.context, action="rollback", actor="recovery")
@@ -236,7 +459,8 @@ class ImportTests(PoolMigrationCase):
         alias = self.base / "queue-alias.jsonl"
         alias.symlink_to(self.context.tasks_file)
         self.assertEqual(
-            migration._fence_path(alias), migration._fence_path(self.context.tasks_file)
+            storage.queue_fence_path(alias),
+            storage.queue_fence_path(self.context.tasks_file),
         )
         self.assertFalse(alias.with_name(alias.name + ".flowforge-import-fence").exists())
         self.context.tasks_file.write_bytes(changed)
@@ -262,7 +486,7 @@ class ImportTests(PoolMigrationCase):
 
         self.assertEqual(self.queue_bytes(), original)
         self.assertIsNone(identity.read_identity(self.context))
-        self.assertFalse(migration._fence_path(self.context.tasks_file).exists())
+        self.assertFalse(storage.queue_fence_path(self.context.tasks_file).exists())
         manifest = migration._incomplete_manifests(self.context)[0]
         reservation_ids = migration._manifest_uuids(manifest)
         reservations = json.loads(
@@ -277,6 +501,29 @@ class ImportTests(PoolMigrationCase):
         self.assertEqual(report.state, "imported")
         self.assertEqual(report.manifest_id, manifest["id"])
         self.assertEqual(binding, models.IdentityBinding.from_json(manifest["binding"]))
+
+    def test_prefence_manifest_reuse_validates_binding_ownership(self):
+        migration = migration_module()
+        self.history_row()
+        original = self.queue_bytes()
+
+        def crash_before_fence(context, manifest):
+            raise RuntimeError("crash before durable intent")
+
+        with mock.patch.object(migration, "_publish_fence", side_effect=crash_before_fence):
+            with self.assertRaisesRegex(RuntimeError, "crash before durable"):
+                migration.apply_import(self.context, actor="tester")
+
+        config_data = config.read_object(self.context.config_file)
+        config_data["workspace"] = str(self.base / "moved-workspace")
+        storage.atomic_json(self.context.config_file, config_data)
+        moved_context = config.resolve_context("one")
+
+        with self.assertRaisesRegex(ValueError, "workspace") as raised:
+            migration.apply_import(moved_context, actor="tester")
+        self.assertEqual(raised.exception.reason, "workspace_locator_mismatch")
+        self.assertEqual(self.queue_bytes(), original)
+        self.assertFalse(storage.queue_fence_path(self.context.tasks_file).exists())
 
     def test_busy_lease_and_unknown_version_leave_queue_untouched(self):
         migration = migration_module()
@@ -389,7 +636,7 @@ class PolicyTests(PoolMigrationCase):
         self.assertEqual(updated.dependencies, patch.dependencies)
         self.assertEqual(updated.profile, patch.profile)
         row = self.rows()[0]
-        self.assertEqual(row["platform_policy"]["revision"], 2)
+        self.assertEqual(row["platform_policy"]["pool"]["revision"], 2)
         self.assertEqual(row["status"], "done")
         self.assertEqual(row["stage"], "execution")
         self.assertEqual(row["history"][0]["ref"]["attempt_id"], "attempt-1")

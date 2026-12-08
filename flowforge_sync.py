@@ -10,6 +10,7 @@ from typing import Any, TypedDict
 
 import flowforge_pool_identity as identity
 import flowforge_pool_migration as migration
+import flowforge_runner_config as runner_config
 import flowforge_storage as storage
 from flowforge_attempts import assert_dispatch_allowed
 from flowforge_config import RuntimeContext
@@ -65,7 +66,10 @@ def plan_sync(context) -> tuple[list[dict[str, Any]], SyncReport]:
     tasks = storage.read_tasks_jsonl(context.tasks_file) if context.tasks_file.exists() else []
     validate_queue(tasks)
     tasks = [dict(task) for task in tasks]
-    binding = identity.read_identity(context)
+    try:
+        binding = identity.read_valid_identity(context)
+    except identity.IdentityConflict as error:
+        raise migration.MigrationError("stale_identity", str(error)) from error
     has_platform_rows = any("platform_task_ref" in task for task in tasks)
     if binding is None and has_platform_rows:
         raise ValueError("Platform queue rows require a project identity")
@@ -90,19 +94,23 @@ def plan_sync(context) -> tuple[list[dict[str, Any]], SyncReport]:
             if binding is not None:
                 row["platform_schema_version"] = 1
                 row["platform_task_ref"] = binding.task_ref(task_id).to_json()
-                row["platform_policy"] = migration.TaskPolicy(
-                    source_hash=str(source["source_hash"])
-                ).to_json()
+                row["platform_policy"] = runner_config.encode_task_platform_policy(
+                    {}, migration.TaskPolicy(source_hash=str(source["source_hash"])).to_json()
+                )
             tasks.append(row)
             by_id[task_id] = row
             report["added"].append(task_id)
             continue
         if binding is not None and "platform_task_ref" not in row:
+            if "platform_schema_version" in row:
+                raise ValueError("Platform queue row is missing a task reference")
             row["platform_schema_version"] = 1
             row["platform_task_ref"] = binding.task_ref(str(row["id"])).to_json()
-            row["platform_policy"] = migration.TaskPolicy(
-                source_hash=str(source["source_hash"])
-            ).to_json()
+            overrides = runner_config.decode_task_platform_policy(row).overrides
+            row["platform_policy"] = runner_config.encode_task_platform_policy(
+                overrides,
+                migration.TaskPolicy(source_hash=str(source["source_hash"])).to_json(),
+            )
         if row.get("source_missing"):
             report["restored"].append(row["id"])
         row["source_missing"] = False
@@ -114,13 +122,17 @@ def plan_sync(context) -> tuple[list[dict[str, Any]], SyncReport]:
             row["source_changed"] = True
             row["observed_source_hash"] = source["source_hash"]
             if policy is not None:
-                row["platform_policy"] = dataclasses.replace(
+                updated_policy = dataclasses.replace(
                     policy,
                     revision=policy.revision + 1,
                     source_hash=str(source["source_hash"]),
                     actor="sync",
                     reason="source_hash_changed",
                 ).to_json()
+                row["platform_policy"] = runner_config.encode_task_platform_policy(
+                    runner_config.decode_task_platform_policy(row).overrides,
+                    updated_policy,
+                )
         else:
             row.pop("source_changed", None)
             row.pop("observed_source_hash", None)
@@ -212,10 +224,13 @@ def _reset_task(context: RuntimeContext, task_id: str) -> None:
             task["source_hash"] = task.pop("observed_source_hash")
             if "platform_task_ref" in task:
                 policy = migration.read_task_policy(context, task)
-                task["platform_policy"] = dataclasses.replace(
+                updated_policy = dataclasses.replace(
                     policy,
                     source_hash=task["source_hash"],
                     actor="sync",
                     reason="source_hash_reset",
                 ).to_json()
+                task["platform_policy"] = runner_config.encode_task_platform_policy(
+                    runner_config.decode_task_platform_policy(task).overrides, updated_policy
+                )
         storage.write_tasks_jsonl(context.tasks_file, tasks)

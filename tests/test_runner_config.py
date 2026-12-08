@@ -283,6 +283,44 @@ class RunnerConfigurationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "OpenCode agent"):
             resolve_step(self.context, task, {"id": "plan", "label": "Plan", "agent": "planner"})
 
+    def test_pool_extension_requires_object_and_valid_platform_schema(self) -> None:
+        self.write_agent("planner", "fixture/local")
+        step: StepConfig = {"id": "plan", "label": "Plan", "agent": "planner"}
+        pool = {"revision": 1, "dependencies": []}
+        valid = {
+            "platform_schema_version": 1,
+            "platform_policy": {
+                "schema_version": 1,
+                "overrides": {"model": "fixture/override"},
+                "pool": pool,
+            },
+        }
+        self.assertEqual(resolve_step(self.context, valid, step).model, "fixture/override")
+
+        for task in (
+            {
+                "platform_policy": {
+                    "schema_version": 1,
+                    "overrides": {},
+                    "pool": pool,
+                }
+            },
+            {
+                "platform_schema_version": 1,
+                "platform_policy": {"schema_version": 1, "pool": []},
+            },
+            {
+                "platform_schema_version": True,
+                "platform_policy": {"schema_version": 1, "pool": pool},
+            },
+            {
+                "platform_schema_version": 2,
+                "platform_policy": {"schema_version": 1, "pool": pool},
+            },
+        ):
+            with self.subTest(task=task), self.assertRaises(ValueError):
+                resolve_step(self.context, task, step)
+
     def test_selected_central_definition_supplies_opencode_model(self) -> None:
         self.write_agent("planner", "fixture/local")
         library = self.root / "library"

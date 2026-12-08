@@ -14,6 +14,7 @@ from typing import Literal
 import flowforge_config as config
 import flowforge_pool_identity as identity
 import flowforge_pool_models as models
+import flowforge_runner_config as runner_config
 import flowforge_storage as storage
 
 
@@ -21,6 +22,14 @@ class MigrationError(ValueError):
     def __init__(self, reason: str, message: str | None = None):
         self.reason = reason
         super().__init__(message or reason)
+
+
+def _validate_digest(value: object, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    if len(value) != 64 or any(character not in models.SHA256_PATTERN for character in value):
+        raise ValueError(f"{label} must be a lowercase SHA-256 digest")
+    return value
 
 
 @dataclass(frozen=True)
@@ -52,6 +61,32 @@ class TaskAcceptance:
     task_revision: int
     criteria_digest: str
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.decision_id, str) or not self.decision_id:
+            raise ValueError("TaskAcceptance.decision_id must be a non-empty string")
+        if isinstance(self.task_revision, bool) or not isinstance(self.task_revision, int):
+            raise ValueError("TaskAcceptance.task_revision must be an integer")
+        if self.task_revision < 1:
+            raise ValueError("TaskAcceptance.task_revision must be >= 1")
+        _validate_digest(self.criteria_digest, "TaskAcceptance.criteria_digest")
+
+    @classmethod
+    def from_json(cls, value: object) -> TaskAcceptance:
+        if not isinstance(value, dict) or set(value) != {
+            "decision_id",
+            "task_revision",
+            "criteria_digest",
+        }:
+            raise ValueError("TaskAcceptance fields must be exact")
+        return cls(value["decision_id"], value["task_revision"], value["criteria_digest"])
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "decision_id": self.decision_id,
+            "task_revision": self.task_revision,
+            "criteria_digest": self.criteria_digest,
+        }
+
 
 class Unset:
     __slots__ = ()
@@ -75,7 +110,6 @@ class TaskPolicy:
     source_hash: str | None = None
     actor: str = ""
     reason: str = ""
-    schema_version: int = 1
 
     def __post_init__(self) -> None:
         if (
@@ -92,46 +126,42 @@ class TaskPolicy:
             raise ValueError("TaskPolicy.profile must be a TaskProfile or None")
         if self.acceptance is not None and not isinstance(self.acceptance, TaskAcceptance):
             raise ValueError("TaskPolicy.acceptance must be a TaskAcceptance or None")
-        if self.schema_version != 1:
-            raise ValueError("unsupported policy schema_version")
 
     @classmethod
     def from_json(cls, value: object) -> TaskPolicy:
         if not isinstance(value, dict):
-            raise ValueError("platform_policy must be an object")
-        required = {"schema_version", "revision", "dependencies"}
+            raise ValueError("platform_policy pool must be an object")
+        required = {"revision", "dependencies"}
         optional = {"profile", "acceptance", "source_hash", "actor", "reason"}
         if not required <= set(value) or not set(value) <= required | optional:
             raise ValueError("invalid platform_policy fields")
-        if value["schema_version"] != 1:
-            raise MigrationError("unsupported_schema", "unsupported policy schema_version")
         dependencies = tuple(models.Dependency.from_json(item) for item in value["dependencies"])
         profile = None if "profile" not in value else TaskProfile.from_json(value["profile"])
+        acceptance = (
+            None if "acceptance" not in value else TaskAcceptance.from_json(value["acceptance"])
+        )
         source_hash = value.get("source_hash")
-        if source_hash is not None and (
-            not isinstance(source_hash, str)
-            or len(source_hash) != 64
-            or any(character not in models.SHA256_PATTERN for character in source_hash)
-        ):
-            raise ValueError("platform_policy.source_hash must be a SHA-256 digest")
+        if source_hash is not None:
+            source_hash = _validate_digest(source_hash, "platform_policy.source_hash")
         return cls(
             revision=value["revision"],
             dependencies=dependencies,
             profile=profile,
+            acceptance=acceptance,
             source_hash=source_hash,
             actor=str(value.get("actor", "")),
             reason=str(value.get("reason", "")),
-            schema_version=1,
         )
 
     def to_json(self) -> dict[str, object]:
         result: dict[str, object] = {
-            "schema_version": 1,
             "revision": self.revision,
             "dependencies": [dependency.to_json() for dependency in self.dependencies],
         }
         if self.profile is not None:
             result["profile"] = self.profile.to_json()
+        if self.acceptance is not None:
+            result["acceptance"] = self.acceptance.to_json()
         if self.source_hash is not None:
             result["source_hash"] = self.source_hash
         result["actor"] = self.actor
@@ -164,19 +194,8 @@ class ImportReport:
     manifest_id: str | None = None
 
 
-def _canonical(path: Path) -> Path:
-    return path.resolve()
-
-
-def _identity_path(context: config.RuntimeContext) -> Path:
-    artifacts = context.artifacts_dir
-    if artifacts is None:
-        artifacts = config.state_home() / context.project_id / "artifacts"
-    return artifacts / "platform" / "v1" / "identity.json"
-
-
 def _migration_dir(context: config.RuntimeContext) -> Path:
-    return _identity_path(context).parent / "migrations"
+    return identity.identity_path(context).parent / "migrations"
 
 
 def _manifest_path(context: config.RuntimeContext, manifest_id: str) -> Path:
@@ -187,10 +206,6 @@ def _marker_path(
     context: config.RuntimeContext, manifest_id: str, action: Literal["commit", "rollback"]
 ) -> Path:
     return _migration_dir(context) / f"{manifest_id}.{action}.json"
-
-
-def _fence_path(queue_path: Path) -> Path:
-    return storage._fence_path(queue_path)
 
 
 def _registry_lock_path(context: config.RuntimeContext) -> Path:
@@ -220,21 +235,21 @@ def _identity_bytes(binding: models.IdentityBinding) -> bytes:
 
 
 def _identity_state(context: config.RuntimeContext) -> bytes | None:
-    path = _identity_path(context)
+    path = identity.identity_path(context)
     return path.read_bytes() if path.is_file() else None
 
 
 def _write_identity_target(context: config.RuntimeContext, manifest: dict[str, object]) -> None:
     record = manifest["identity"]
     assert isinstance(record, dict)
-    data = bytes(str(record["target_bytes"]), encoding="utf-8")
-    storage._atomic_text_unchecked(_identity_path(context), data.decode("utf-8"))
+    data = _verified_blob(record, "target_bytes", record["target_hash"])
+    storage._atomic_text_unchecked(identity.identity_path(context), data.decode("utf-8"))
 
 
 def _write_queue_target(context: config.RuntimeContext, manifest: dict[str, object]) -> None:
     record = manifest["queue"]
     assert isinstance(record, dict)
-    data = bytes(str(record["target_bytes"]), encoding="utf-8")
+    data = _verified_blob(record, "target_bytes", record["target_hash"])
     storage._write_queue_bytes_unchecked(context.tasks_file, data)
 
 
@@ -307,9 +322,18 @@ def _attempt_bindings(
 
 def _initial_policy(row: dict[str, object]) -> TaskPolicy:
     source_hash = row.get("source_hash")
-    if source_hash is not None and not isinstance(source_hash, str):
+    if (
+        not isinstance(source_hash, str)
+        or len(source_hash) != 64
+        or any(character not in models.SHA256_PATTERN for character in source_hash)
+    ):
         source_hash = None
     return TaskPolicy(source_hash=source_hash)
+
+
+def _encode_row_policy(row: dict[str, object], policy: TaskPolicy) -> dict[str, object]:
+    overrides = runner_config.decode_task_platform_policy(row).overrides
+    return runner_config.encode_task_platform_policy(overrides, policy.to_json())
 
 
 def _build_target_rows(
@@ -323,7 +347,7 @@ def _build_target_rows(
         local_id = str(row["id"])
         updated["platform_schema_version"] = 1
         updated["platform_task_ref"] = binding.task_ref(local_id).to_json()
-        updated["platform_policy"] = _initial_policy(row).to_json()
+        updated["platform_policy"] = _encode_row_policy(row, _initial_policy(row))
         history = updated.get("history", [])
         if isinstance(history, list):
             updated["history"] = [
@@ -361,6 +385,7 @@ def _record_reservation(context: config.RuntimeContext, manifest: dict[str, obje
         raw = json.loads(path.read_text(encoding="utf-8"))
         if (
             not isinstance(raw, dict)
+            or type(raw.get("schema_version")) is not int
             or raw.get("schema_version") != 1
             or not isinstance(raw.get("uuids"), list)
         ):
@@ -387,6 +412,7 @@ def _record_decision(
         raw = json.loads(path.read_text(encoding="utf-8"))
         if (
             not isinstance(raw, dict)
+            or type(raw.get("schema_version")) is not int
             or raw.get("schema_version") != 1
             or not isinstance(raw.get("records"), list)
         ):
@@ -416,7 +442,7 @@ def _record_decision(
 def _publish_fence(context: config.RuntimeContext, manifest: dict[str, object]) -> None:
     manifest_path = _manifest_path(context, str(manifest["id"]))
     storage._atomic_text_unchecked(
-        _fence_path(context.tasks_file),
+        storage.queue_fence_path(context.tasks_file),
         json.dumps(
             {"schema_version": 1, "manifest_locator": str(manifest_path.resolve())},
             ensure_ascii=False,
@@ -428,7 +454,7 @@ def _publish_fence(context: config.RuntimeContext, manifest: dict[str, object]) 
 def _validate_manifest(context: config.RuntimeContext, manifest: object) -> dict[str, object]:
     if not isinstance(manifest, dict):
         raise MigrationError("invalid_manifest", "migration manifest must be an object")
-    if manifest.get("schema_version") != 1:
+    if type(manifest.get("schema_version")) is not int or manifest.get("schema_version") != 1:
         raise MigrationError("unsupported_schema", "unsupported migration schema_version")
     expected = {
         "schema_version",
@@ -438,7 +464,6 @@ def _validate_manifest(context: config.RuntimeContext, manifest: object) -> dict
         "queue_locator",
         "identity",
         "queue",
-        "rows",
         "runs",
     }
     if not expected <= set(manifest) or not set(manifest) <= expected:
@@ -454,13 +479,17 @@ def _validate_manifest(context: config.RuntimeContext, manifest: object) -> dict
     if manifest["project"] != context.project_id:
         raise MigrationError("project_mismatch", "manifest belongs to another project")
     binding = models.IdentityBinding.from_json(manifest["binding"])
-    if binding.project_name != context.project_id:
-        raise MigrationError("binding_mismatch", "manifest binding project mismatch")
-    if _canonical(Path(str(manifest["queue_locator"]))) != _canonical(context.tasks_file):
+    try:
+        identity.validate_binding(context, binding)
+    except identity.IdentityConflict as error:
+        raise MigrationError(error.reason, str(error)) from error
+    if identity.canonical(Path(str(manifest["queue_locator"]))) != identity.canonical(
+        context.tasks_file
+    ):
         raise MigrationError("queue_locator_mismatch", "manifest queue locator mismatch")
+    manifest_identity = manifest["identity"]
     queue = manifest["queue"]
-    identity = manifest["identity"]
-    if not isinstance(queue, dict) or not isinstance(identity, dict):
+    if not isinstance(queue, dict) or not isinstance(manifest_identity, dict):
         raise MigrationError("invalid_manifest", "invalid phase records")
     queue_keys = {
         "locator",
@@ -469,24 +498,66 @@ def _validate_manifest(context: config.RuntimeContext, manifest: object) -> dict
         "target_hash",
         "target_bytes",
     }
-    identity_keys = {"locator", "original_hash", "target_hash", "target_bytes"}
-    if not queue_keys <= set(queue) or not identity_keys <= set(identity):
+    identity_keys = {
+        "locator",
+        "backup_locator",
+        "original_hash",
+        "target_hash",
+        "target_bytes",
+    }
+    if set(queue) != queue_keys or set(manifest_identity) != identity_keys:
         raise MigrationError("invalid_manifest", "invalid hash records")
+    if identity.canonical(Path(str(manifest_identity["locator"]))) != identity.canonical(
+        identity.identity_path(context)
+    ):
+        raise MigrationError("identity_locator_mismatch", "manifest identity locator mismatch")
+    queue_hash = queue["original_hash"]
+    queue_target_hash = queue["target_hash"]
+    identity_hash = manifest_identity["original_hash"]
+    identity_target_hash = manifest_identity["target_hash"]
+    if not isinstance(queue_hash, str) or not isinstance(queue_target_hash, str):
+        raise MigrationError("invalid_manifest", "invalid queue hashes")
+    _validate_digest(queue_hash, "manifest queue original_hash")
+    _validate_digest(queue_target_hash, "manifest queue target_hash")
+    if identity_hash is not None:
+        _validate_digest(identity_hash, "manifest identity original_hash")
+    _validate_digest(identity_target_hash, "manifest identity target_hash")
     backup = Path(str(queue["backup_locator"]))
-    if not backup.is_file() or _file_digest(backup) != queue["original_hash"]:
-        raise MigrationError("backup_hash_mismatch", "queue backup hash mismatch")
-    if not isinstance(manifest["rows"], dict) or not isinstance(manifest["runs"], dict):
-        raise MigrationError("invalid_manifest", "invalid row or run records")
+    identity_backup = Path(str(manifest_identity["backup_locator"]))
+    if not backup.is_file() or _file_digest(backup) != queue_hash:
+        raise MigrationError("manifest_hash_mismatch", "manifest hash mismatch: queue backup")
+    if not identity_backup.is_file():
+        raise MigrationError("manifest_hash_mismatch", "manifest hash mismatch: identity backup")
+    identity_backup_bytes = identity_backup.read_bytes()
+    if (identity_hash is None and identity_backup_bytes != b"") or (
+        identity_hash is not None and _digest(identity_backup_bytes) != identity_hash
+    ):
+        raise MigrationError("manifest_hash_mismatch", "manifest hash mismatch: identity backup")
+    _verified_blob(queue, "target_bytes", queue_target_hash)
+    _verified_blob(manifest_identity, "target_bytes", identity_target_hash)
+    if not isinstance(manifest["runs"], dict):
+        raise MigrationError("invalid_manifest", "invalid run records")
     return manifest
 
 
+def _verified_blob(record: dict[str, object], key: str, expected_hash: object) -> bytes:
+    value = record.get(key)
+    if not isinstance(value, str):
+        raise MigrationError("manifest_hash_mismatch", f"manifest hash mismatch: invalid {key}")
+    data = value.encode("utf-8")
+    if _digest(data) != expected_hash:
+        raise MigrationError("manifest_hash_mismatch", f"manifest hash mismatch: {key}")
+    return data
+
+
 def _load_manifest_from_fence(context: config.RuntimeContext) -> dict[str, object]:
-    fence_path = _fence_path(context.tasks_file)
+    fence_path = storage.queue_fence_path(context.tasks_file)
     try:
         raw = json.loads(fence_path.read_text(encoding="utf-8"))
         if (
             not isinstance(raw, dict)
             or set(raw) != {"schema_version", "manifest_locator"}
+            or type(raw["schema_version"]) is not int
             or raw["schema_version"] != 1
             or not isinstance(raw["manifest_locator"], str)
         ):
@@ -520,6 +591,7 @@ def _load_marker(
             raw = json.loads(path.read_text(encoding="utf-8"))
             if (
                 not isinstance(raw, dict)
+                or type(raw.get("schema_version")) is not int
                 or raw.get("schema_version") != 1
                 or raw.get("manifest_id") != manifest["id"]
                 or raw.get("action") != action
@@ -539,16 +611,28 @@ def _queue_stats(tasks: list[dict[str, object]]) -> tuple[int, int]:
 def _is_imported(
     context: config.RuntimeContext, tasks: list[dict[str, object]]
 ) -> models.IdentityBinding | None:
-    binding = identity.read_identity(context)
+    binding = identity.read_valid_identity(context)
+    platform_rows = [
+        row for row in tasks if "platform_task_ref" in row or "platform_schema_version" in row
+    ]
     if binding is None:
-        if any("platform_schema_version" in row or "platform_policy" in row for row in tasks):
+        if platform_rows:
             raise MigrationError("partial_platform_queue", "identity is missing")
         return None
-    for row in tasks:
+    if not platform_rows:
+        return None
+    if len(platform_rows) != len(tasks):
+        raise MigrationError("partial_platform_queue", "queue is partially imported")
+    for row in platform_rows:
         task_ref = models.TaskRef.from_json(row.get("platform_task_ref"))
-        if row.get("platform_schema_version") != 1 or task_ref != binding.task_ref(str(row["id"])):
+        if (
+            type(row.get("platform_schema_version")) is not int
+            or row.get("platform_schema_version") != 1
+        ):
+            raise MigrationError("unsupported_schema", "queue row platform schema is unsupported")
+        if task_ref != binding.task_ref(str(row["id"])):
             raise MigrationError("partial_platform_queue", "queue row is not imported")
-        TaskPolicy.from_json(row.get("platform_policy"))
+        read_task_policy(context, row)
     return binding
 
 
@@ -564,7 +648,11 @@ def _all_reserved_uuids(context: config.RuntimeContext) -> set[uuid.UUID]:
             continue
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+            if (
+                not isinstance(raw, dict)
+                or type(raw.get("schema_version")) is not int
+                or raw.get("schema_version") != 1
+            ):
                 continue
             for value in raw.get("uuids", []):
                 if isinstance(value, str):
@@ -584,12 +672,11 @@ def _incomplete_manifests(context: config.RuntimeContext) -> list[dict[str, obje
             continue
         try:
             manifest = _validate_manifest(context, json.loads(path.read_text(encoding="utf-8")))
-        except (MigrationError, OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+        except MigrationError:
+            raise
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
             raise MigrationError("invalid_manifest", str(error)) from error
-        if not any(
-            _marker_path(context, str(manifest["id"]), action).exists()
-            for action in ("commit", "rollback")
-        ):
+        if _load_marker(context, manifest) is None:
             manifests.append(manifest)
     return manifests
 
@@ -623,6 +710,14 @@ def _assert_hash(path: Path, expected: str | None, actual: str | None, label: st
         )
 
 
+def _verified_backup(path: Path, expected_hash: str | None) -> bytes:
+    data = path.read_bytes()
+    actual_hash = None if expected_hash is None and data == b"" else _digest(data)
+    if actual_hash != expected_hash:
+        raise MigrationError("manifest_hash_mismatch", f"invalid backup bytes: {path}")
+    return data
+
+
 def _write_commit_marker(
     context: config.RuntimeContext,
     manifest: dict[str, object],
@@ -654,7 +749,7 @@ def _finish_commit(context: config.RuntimeContext, manifest: dict[str, object], 
         phase = _phase(context, manifest)
     if phase == "identity":
         _assert_hash(
-            _identity_path(context),
+            identity.identity_path(context),
             str(identity_record["target_hash"]),
             _digest(_identity_state(context) or b""),
             "identity",
@@ -670,7 +765,7 @@ def _finish_commit(context: config.RuntimeContext, manifest: dict[str, object], 
     if phase != "queue":
         raise MigrationError("phase_mismatch", "import recovery phase is invalid")
     _assert_hash(
-        _identity_path(context),
+        identity.identity_path(context),
         str(identity_record["target_hash"]),
         _digest(_identity_state(context) or b""),
         "identity",
@@ -683,7 +778,7 @@ def _finish_commit(context: config.RuntimeContext, manifest: dict[str, object], 
     )
     _write_commit_marker(context, manifest, actor, "commit")
     _record_decision(context, manifest, "commit", actor)
-    _unlink(_fence_path(context.tasks_file))
+    _unlink(storage.queue_fence_path(context.tasks_file))
 
 
 def _finish_rollback(
@@ -699,7 +794,7 @@ def _finish_rollback(
         )
     if phase == "queue":
         _assert_hash(
-            _identity_path(context),
+            identity.identity_path(context),
             str(identity_record["target_hash"]),
             _digest(_identity_state(context) or b""),
             "identity",
@@ -710,12 +805,14 @@ def _finish_rollback(
             _file_digest(context.tasks_file),
             "queue",
         )
-        backup = Path(str(queue_record["backup_locator"]))
-        storage._write_queue_bytes_unchecked(context.tasks_file, backup.read_bytes())
+        backup = _verified_backup(
+            Path(str(queue_record["backup_locator"])), str(queue_record["original_hash"])
+        )
+        storage._write_queue_bytes_unchecked(context.tasks_file, backup)
         phase = _phase(context, manifest)
     if phase == "identity":
         _assert_hash(
-            _identity_path(context),
+            identity.identity_path(context),
             str(identity_record["target_hash"]),
             _digest(_identity_state(context) or b""),
             "identity",
@@ -727,16 +824,21 @@ def _finish_rollback(
             "queue",
         )
         if identity_record["original_hash"] is None:
-            _unlink(_identity_path(context))
+            _unlink(identity.identity_path(context))
         else:
-            original = bytes(str(identity_record["original_bytes"]), encoding="utf-8")
-            storage._atomic_text_unchecked(_identity_path(context), original.decode("utf-8"))
+            original = _verified_backup(
+                Path(str(identity_record["backup_locator"])),
+                str(identity_record["original_hash"]),
+            )
+            storage._atomic_text_unchecked(
+                identity.identity_path(context), original.decode("utf-8")
+            )
         phase = _phase(context, manifest)
     if phase != "original":
         raise MigrationError("phase_mismatch", "rollback phase is invalid")
     _write_commit_marker(context, manifest, actor, "rollback")
     _record_decision(context, manifest, "rollback", actor)
-    _unlink(_fence_path(context.tasks_file))
+    _unlink(storage.queue_fence_path(context.tasks_file))
 
 
 def _apply_locked(context: config.RuntimeContext, *, actor: str) -> ImportReport:
@@ -746,14 +848,14 @@ def _apply_locked(context: config.RuntimeContext, *, actor: str) -> ImportReport
     storage.validate_queue(tasks)
     row_count, attempt_count = _queue_stats(tasks)
 
-    if _fence_path(context.tasks_file).exists():
+    if storage.queue_fence_path(context.tasks_file).exists():
         active_manifest = _load_manifest_from_fence(context)
         marker = _load_marker(context, active_manifest)
         if marker == "commit":
             if _phase(context, active_manifest) != "queue":
                 raise MigrationError("queue_hash_mismatch", "committed bytes changed")
             _record_decision(context, active_manifest, "commit", actor)
-            _unlink(_fence_path(context.tasks_file))
+            _unlink(storage.queue_fence_path(context.tasks_file))
             return ImportReport(
                 context.project_id,
                 "imported",
@@ -766,7 +868,7 @@ def _apply_locked(context: config.RuntimeContext, *, actor: str) -> ImportReport
             if _phase(context, active_manifest) != "original":
                 raise MigrationError("queue_hash_mismatch", "rolled-back bytes changed")
             _record_decision(context, active_manifest, "rollback", actor)
-            _unlink(_fence_path(context.tasks_file))
+            _unlink(storage.queue_fence_path(context.tasks_file))
             return ImportReport(
                 context.project_id,
                 "rolled_back",
@@ -823,35 +925,36 @@ def _apply_locked(context: config.RuntimeContext, *, actor: str) -> ImportReport
             "id": manifest_id,
             "project": context.project_id,
             "binding": binding.to_json(),
-            "queue_locator": str(_canonical(context.tasks_file)),
+            "queue_locator": str(identity.canonical(context.tasks_file)),
             "identity": {
-                "locator": str(_identity_path(context)),
+                "locator": str(identity.identity_path(context)),
+                "backup_locator": str(_migration_dir(context) / f"{manifest_id}.identity.backup"),
                 "original_hash": None if original_identity is None else _digest(original_identity),
                 "target_hash": _digest(target_identity),
                 "target_bytes": target_identity.decode("utf-8"),
-                "original_bytes": ""
-                if original_identity is None
-                else original_identity.decode("utf-8"),
             },
             "queue": {
-                "locator": str(_canonical(context.tasks_file)),
+                "locator": str(identity.canonical(context.tasks_file)),
                 "backup_locator": str(_migration_dir(context) / f"{manifest_id}.queue.backup"),
                 "original_hash": _digest(original_queue),
                 "target_hash": _digest(target_queue),
                 "target_bytes": target_queue.decode("utf-8"),
-            },
-            "rows": {
-                str(row["id"]): models.TaskRef.from_json(row["platform_task_ref"]).to_json()
-                for row in target_rows
             },
             "runs": {key: value.to_json() for key, value in runs.items()},
         }
 
     manifest_id = str(manifest["id"])
     backup = _migration_dir(context) / f"{manifest_id}.queue.backup"
+    identity_backup = _migration_dir(context) / f"{manifest_id}.identity.backup"
     if not backup.exists():
         storage._atomic_text_unchecked(backup, original_queue.decode("utf-8"))
+    if not identity_backup.exists():
+        storage._atomic_text_unchecked(
+            identity_backup,
+            original_identity.decode("utf-8") if original_identity is not None else "",
+        )
     _atomic_json(_manifest_path(context, manifest_id), manifest)
+    manifest = _validate_manifest(context, manifest)
     _record_reservation(context, manifest)
     _publish_fence(context, manifest)
     _finish_commit(context, manifest, actor)
@@ -866,7 +969,9 @@ def inspect_import(context: config.RuntimeContext) -> ImportReport:
         row_count, attempt_count = _queue_stats(tasks)
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
         raise MigrationError("invalid_queue", str(error)) from error
-    if _fence_path(context.tasks_file).exists():
+    if storage.queue_fence_path(context.tasks_file).exists():
+        active_manifest = _load_manifest_from_fence(context)
+        _load_marker(context, active_manifest)
         return ImportReport(
             context.project_id,
             "recovering",
@@ -910,7 +1015,7 @@ def recover_import(
             with storage.file_transaction(context.tasks_file):
                 tasks = storage.read_tasks_jsonl(context.tasks_file)
                 row_count, attempt_count = _queue_stats(tasks)
-                fence = _fence_path(context.tasks_file)
+                fence = storage.queue_fence_path(context.tasks_file)
                 if not fence.exists():
                     markers = list(_migration_dir(context).glob("*.commit.json")) + list(
                         _migration_dir(context).glob("*.rollback.json")
@@ -963,13 +1068,21 @@ def recover_import(
 
 
 def read_task_policy(context: config.RuntimeContext, row: dict[str, object]) -> TaskPolicy:
-    binding = identity.read_identity(context)
+    binding = identity.read_valid_identity(context)
     task_ref = models.TaskRef.from_json(row.get("platform_task_ref"))
-    if binding is not None and task_ref != binding.task_ref(str(row["id"])):
+    if binding is None:
+        raise MigrationError("identity_missing", "task policy requires a project identity")
+    if task_ref != binding.task_ref(str(row["id"])):
         raise MigrationError("task_ref_mismatch", "task identity does not match queue owner")
-    if row.get("platform_schema_version") != 1:
+    if (
+        type(row.get("platform_schema_version")) is not int
+        or row.get("platform_schema_version") != 1
+    ):
         raise MigrationError("unsupported_schema", "unsupported task platform schema")
-    return TaskPolicy.from_json(row.get("platform_policy"))
+    decoded = runner_config.decode_task_platform_policy(row)
+    if decoded.pool is None:
+        raise MigrationError("missing_pool_policy", "imported task has no pool policy")
+    return TaskPolicy.from_json(decoded.pool)
 
 
 def update_task_policy(
@@ -983,43 +1096,93 @@ def update_task_policy(
 ) -> TaskPolicy:
     if not actor or not reason:
         raise ValueError("policy mutation requires actor and reason")
-    with storage.file_transaction(context.tasks_file):
-        storage.require_queue_writable(context.tasks_file)
-        tasks = storage.read_tasks_jsonl(context.tasks_file)
-        index = next(
-            (
-                position
-                for position, row in enumerate(tasks)
-                if models.TaskRef.from_json(row.get("platform_task_ref")) == task
-            ),
-            None,
-        )
-        if index is None:
-            raise MigrationError("task_not_found", "task reference is not in this queue")
-        policy = read_task_policy(context, tasks[index])
-        if policy.revision != expected_revision:
+    lease = storage.acquire_execution(context)
+    if lease is None:
+        raise MigrationError("execution_busy", "execution busy while policy CAS is active")
+    try:
+        with storage.file_transaction(_registry_lock_path(context)):
+            with storage.file_transaction(context.tasks_file):
+                storage.require_queue_writable(context.tasks_file)
+                tasks = storage.read_tasks_jsonl(context.tasks_file)
+                index = next(
+                    (
+                        position
+                        for position, row in enumerate(tasks)
+                        if models.TaskRef.from_json(row.get("platform_task_ref")) == task
+                    ),
+                    None,
+                )
+                if index is None:
+                    raise MigrationError("task_not_found", "task reference is not in this queue")
+                policy = read_task_policy(context, tasks[index])
+                if policy.revision != expected_revision:
+                    raise MigrationError(
+                        "revision_mismatch",
+                        f"policy revision mismatch: is {policy.revision}, expected {expected_revision}",
+                    )
+                updated = policy.apply_patch(patch, actor=actor, reason=reason)
+                tasks[index]["platform_policy"] = _encode_row_policy(tasks[index], updated)
+                storage.write_tasks_jsonl(context.tasks_file, tasks)
+                return updated
+    finally:
+        lease.close()
+
+
+def _record_rebind(
+    context: config.RuntimeContext,
+    expected: models.IdentityBinding,
+    replacement: models.IdentityBinding,
+    *,
+    actor: str,
+    reason: str,
+) -> None:
+    path = identity.identity_path(context).parent / "identity-rebinds.json"
+    records: dict[str, object] = {"schema_version": 1}
+    entries: list[object] = []
+    if path.is_file():
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(raw, dict)
+            or type(raw.get("schema_version")) is not int
+            or raw.get("schema_version") != 1
+            or not isinstance(raw.get("records"), list)
+        ):
+            raise MigrationError("invalid_rebind_record", "invalid identity rebind records")
+        records = raw
+        raw_entries = raw.get("records")
+        if not isinstance(raw_entries, list):
+            raise MigrationError("invalid_rebind_record", "invalid identity rebind records")
+        entries = list(raw_entries)
+    entries.append(
+        {
+            "schema_version": 1,
+            "actor": actor,
+            "reason": reason,
+            "expected": expected.to_json(),
+            "replacement": replacement.to_json(),
+        }
+    )
+    _atomic_json(path, {**records, "records": entries})
+
+
+def _assert_destination_rows(
+    context: config.RuntimeContext, replacement: models.IdentityBinding
+) -> None:
+    if not context.tasks_file.is_file():
+        raise MigrationError("destination_queue_missing", "rebind destination queue is missing")
+    tasks = storage.read_tasks_jsonl(context.tasks_file)
+    platform_rows = [row for row in tasks if "platform_task_ref" in row]
+    if not platform_rows:
+        return
+    if len(platform_rows) != len(tasks):
+        raise MigrationError("destination_data_mismatch", "destination queue is partial")
+    for row in platform_rows:
+        if models.TaskRef.from_json(row.get("platform_task_ref")) != replacement.task_ref(
+            str(row["id"])
+        ):
             raise MigrationError(
-                "revision_mismatch",
-                f"policy revision mismatch: is {policy.revision}, expected {expected_revision}",
+                "destination_data_mismatch", "destination task refs do not preserve identity"
             )
-        updated = policy.apply_patch(patch, actor=actor, reason=reason)
-        tasks[index]["platform_policy"] = updated.to_json()
-        storage.write_tasks_jsonl(context.tasks_file, tasks)
-        return updated
-
-
-def _other_queue_owner(
-    context: config.RuntimeContext, expected: models.IdentityBinding
-) -> models.IdentityBinding | None:
-    for project in config.list_projects(context.config_dir):
-        name = project["id"]
-        if name == context.project_id:
-            continue
-        other = config.resolve_context(name, root=context.config_dir)
-        binding = identity.read_identity(other)
-        if binding is not None and _canonical(binding.queue) == _canonical(context.tasks_file):
-            return binding
-    return None
 
 
 def rebind_identity(
@@ -1047,21 +1210,27 @@ def rebind_identity(
                     expected.project_id,
                     expected.workspace_id,
                     expected.queue_id,
-                    _canonical(context.workspace),
-                    _canonical(context.tasks_file),
+                    identity.canonical(context.workspace),
+                    identity.canonical(context.tasks_file),
                 )
                 if destination == expected:
                     raise MigrationError(
                         "binding_mismatch", "rebind destination matches the old binding"
                     )
-                owner = _other_queue_owner(context, expected)
-                if owner is not None:
-                    raise MigrationError(
-                        "binding_conflict", "destination queue already has an owner"
-                    )
-                if context.tasks_file.exists():
-                    storage.require_queue_writable(context.tasks_file)
-                storage.atomic_json(_identity_path(context), destination.to_json())
+                try:
+                    identity.validate_replacement(context, expected, destination)
+                except identity.IdentityConflict as error:
+                    raise MigrationError(error.reason, str(error)) from error
+                _assert_destination_rows(context, destination)
+                storage.require_queue_writable(context.tasks_file)
+                storage.atomic_json(identity.identity_path(context), destination.to_json())
+                _record_rebind(
+                    context,
+                    expected,
+                    destination,
+                    actor=actor,
+                    reason=reason,
+                )
                 return destination
     finally:
         lease.close()
