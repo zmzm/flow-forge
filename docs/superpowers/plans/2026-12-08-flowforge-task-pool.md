@@ -58,7 +58,7 @@ FP-02, принята. База ветки `b121abe` включает FP-04.
   очереди. Прямой вызов не запускает адаптер, batch может выполнить следующую
   допустимую задачу (этап 3).
 
-### Этап 1. Ссылки и реестр идентичности
+### Task 1. Ссылки и реестр идентичности
 
 **Файлы.** Новый `flowforge_pool_models.py` для immutable records и строгого
 разбора. Новый `flowforge_pool_identity.py` для реестра. Использовать
@@ -95,7 +95,7 @@ digest критериев, `latest_accepted` не содержит фиктив�
 - [ ] Повторить целевой тест, проверить отсутствие записи при read-only и
   закоммитить модели, реестр и тесты локально.
 
-### Этап 2. Импорт, восстановление и редакция политики
+### Task 2. Импорт, восстановление и редакция политики
 
 **Файлы.** Новый `flowforge_pool_migration.py` для import/recovery/rebind,
 `flowforge_storage.py` для queue mutation и CAS, `flowforge_sync.py` для сохранения
@@ -148,7 +148,7 @@ reason: str) -> TaskPolicy` применяет типизированный patc
 - [ ] Повторить целевой тест. Закоммитить изменение без пользовательской команды
   применения импорта. Команда появится после общего admission и проверки writers.
 
-### Этап 3. Native run binding и защита путей записи/старта
+### Task 3. Native run binding и защита путей записи/старта
 
 **Файлы.** `flowforge_execution.py`, `flowforge_attempts.py`,
 `pipeline_runner.py`, `headless_runner.py`, `flowforge_service.py`,
@@ -198,7 +198,7 @@ runner spawn. Native attempt расширяется optional `platform_run_id` �
   title, логи и API 2 receipts остаются совместимы.
 - [ ] Повторить целевой набор и закоммитить после проверки существующих путей.
 
-### Этап 4. Проекция зависимостей и evidence
+### Task 4. Проекция зависимостей и evidence
 
 **Файлы.** Новый `flowforge_pool.py`, `tests/test_pool_projection.py`.
 
@@ -235,7 +235,7 @@ criteria digest, evidence digest, decision reference и dependency evidence.
   unaccepted. Положительные и ошибочные ветки покрывают типизированные fixtures.
 - [ ] Повторить целевой набор и закоммитить проекцию и тесты.
 
-### Этап 5. CLI и проверка совместимости
+### Task 5. CLI и проверка совместимости
 
 **Файлы.** `flowforge_cli.py`, `docs/projects.md`, `pyproject.toml` при
 необходимости включить модули в проверки, `tests/test_pool_cli.py`.
