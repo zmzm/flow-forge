@@ -15,6 +15,7 @@ import threading
 import time
 from pathlib import Path
 
+from flowforge_attempts import project_runner_history
 from flowforge_config import RuntimeContext, resolve_context
 from flowforge_execution import Execution, preflight
 from flowforge_opencode import RunControl
@@ -150,12 +151,22 @@ def load_record(path: Path) -> dict:
 
 
 def native_attempt(record: dict) -> dict | None:
-    rows = read_tasks_jsonl(Path(record["native_queue"]))
+    queue = Path(record["native_queue"])
+    rows = read_tasks_jsonl(queue)
     index = find_task_index(rows, record["task_id"])
     if index is None:
         return None
     row = rows[index]
     for attempt in reversed(row.get("history", [])):
+        if "runner_schema_version" in attempt:
+            projection = project_runner_history(
+                attempt, queue=queue, task_id=record["task_id"], request_id=record["request_id"]
+            )
+            if projection is not None:
+                if not projection["terminal"] and row.get("attempt_id") == projection["attempt_id"]:
+                    projection["status"] = row.get("status")
+                return projection
+            continue
         if attempt.get("request_id") == record["request_id"]:
             return {**attempt, "terminal": True}
     if row.get("execution_request_id") == record["request_id"]:

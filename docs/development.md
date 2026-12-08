@@ -69,6 +69,12 @@ do not load executable filenames through `importlib`.
 
 ## Conventions
 
+Runner adapter tests use local fake processes and sanitized protocol transcripts.
+For Codex, regenerate JSON schemas with the pinned CLI's
+`codex app-server generate-json-schema --out <directory>` command when updating
+protocol fixtures. Record the version and hashes of the schemas used. See
+[Runner configuration and availability](runners.md) for what the fixtures verify.
+
 Use readable names, four-space indentation, grouped imports and one statement per
 line, following [PEP 8](https://peps.python.org/pep-0008/). Ruff owns formatting with
 a project line length of 100 and a Python 3.10 target. Its rules check syntax,

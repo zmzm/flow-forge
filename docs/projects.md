@@ -172,6 +172,10 @@ outputs unless `artifacts_dir` is explicitly set. No existing output is moved.
 
 ## Workflows and agents
 
+Use `flowforge runner list --project <id>` to inspect static availability before
+selecting a runner for a workflow. See [Runner configuration and availability](runners.md)
+for the Codex runtime binding, versioned reports, and recovery behavior.
+
 Workflow priority: invocation `--workflow NAME` > task `"workflow": "NAME"` >
 project workflow (`workflow_file` when explicitly set, otherwise `workflow`) >
 central defaults > bundled default. A project named workflow overrides an inherited

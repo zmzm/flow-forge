@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import tempfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
@@ -71,6 +71,29 @@ def execution_lock_paths(context: RuntimeContext) -> list[Path]:
 class ExecutionLocks:
     def __init__(self, handles: list[IO[str]]) -> None:
         self.handles = handles
+        self._owner_pid = os.getpid()
+
+    def assert_held(self, context: RuntimeContext) -> None:
+        """Validate live canonical handles, including accidental unlock/replacement.
+
+        A caller flag or a PID file is not proof of an execution lease. Probe
+        each inode through an independent open description without creating files.
+        """
+        paths = execution_lock_paths(context)
+        if self._owner_pid != os.getpid() or len(self.handles) != len(paths):
+            raise ValueError("An active canonical execution lease is required")
+        for handle, path in zip(self.handles, paths, strict=True):
+            if handle.closed:
+                raise ValueError("Execution lease is closed")
+            try:
+                actual = os.fstat(handle.fileno())
+                expected = path.stat()
+                if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
+                    raise ValueError("Execution lease belongs to another context")
+                if not lock_held(path):
+                    raise ValueError("Execution lease was released")
+            except OSError as exc:
+                raise ValueError("Execution lease cannot be verified") from exc
 
     def close(self) -> None:
         for handle in reversed(self.handles):
@@ -139,6 +162,45 @@ def append_history(path: Path, task_id: str, attempt: dict) -> None:
             write_tasks_jsonl(path, tasks)
 
 
+def upsert_runner_history(
+    path: Path, task_id: str, attempt_id: str, record: Mapping[str, Any]
+) -> None:
+    """Fresh-read/merge one runner attempt; durable terminal receipts are immutable."""
+    if (
+        record.get("runner_schema_version") != 1
+        or record.get("ref", {}).get("attempt_id") != attempt_id
+    ):
+        raise ValueError("Invalid runner history identity")
+    with file_transaction(path):
+        tasks = read_tasks_jsonl(path)
+        index = find_task_index(tasks, task_id)
+        if index is None:
+            raise ValueError(f"Task no longer exists: {task_id}")
+        history = tasks[index].setdefault("history", [])
+        if not isinstance(history, list):
+            raise ValueError("Invalid attempt history")
+        matches = [
+            i
+            for i, item in enumerate(history)
+            if isinstance(item, dict)
+            and item.get("runner_schema_version") is not None
+            and item.get("ref", {}).get("attempt_id") == attempt_id
+        ]
+        if len(matches) > 1:
+            raise ValueError("Duplicate runner attempt identity")
+        if matches:
+            old = history[matches[0]]
+            merged = {**old, **record}
+            if old.get("phase") == "terminal" and merged != old:
+                raise ValueError("Terminal runner history is immutable")
+            if merged == old:
+                return
+            history[matches[0]] = merged
+        else:
+            history.append(dict(record))
+        write_tasks_jsonl(path, tasks)
+
+
 def read_tasks_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         raise FileNotFoundError(f"Tasks file not found: {path}")
@@ -175,7 +237,9 @@ def _persist_task_update(path: Path, task_id: str, updates: dict[str, Any]) -> N
         write_tasks_jsonl(path, tasks)
 
 
-def recover_stale_running_tasks(path: Path) -> list[str]:
+def recover_stale_running_tasks(
+    path: Path, *, excluded_task_ids: frozenset[str] = frozenset()
+) -> list[str]:
     """Mark 'running' tasks (left over from a dead process) as failed so they auto-resume."""
     if not path.exists():
         return []
@@ -183,7 +247,7 @@ def recover_stale_running_tasks(path: Path) -> list[str]:
         tasks = read_tasks_jsonl(path)
         recovered = []
         for task in tasks:
-            if task.get("status") == "running":
+            if task.get("status") == "running" and task.get("id") not in excluded_task_ids:
                 task["status"] = "failed"
                 recovered.append(str(task.get("id") or "-"))
         if recovered:

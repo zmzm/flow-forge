@@ -26,6 +26,8 @@ from flowforge_execution import Execution
 from flowforge_models import StepConfig
 from flowforge_navigation import ProjectScope, project_scope
 from flowforge_navigation_ui import MainMenuScreen, NavigationHelp, ProjectsScreen
+from flowforge_runner_config import resolve_step
+from flowforge_runners import RunnerReport, get_runner
 
 FILTERS = ["all", "todo", "running", "failed", "done"]
 EVENT_TEXT_LIMIT = 2_000
@@ -127,7 +129,7 @@ def read_tasks(path: Path) -> list[dict[str, Any]]:
 def fmt_agents(task: dict[str, Any], context=None) -> str:
     step_configs = context.steps(task) if context else runner.read_step_configs()
     agents = runner.task_agents(task, step_configs)
-    return ", ".join(agents[step["id"]] for step in step_configs)
+    return ", ".join(agents.get(step["id"], "Codex") for step in step_configs)
 
 
 def status_color(status: str) -> str:
@@ -200,16 +202,16 @@ class EditTaskScreen(ModalScreen[dict[str, Any] | None]):
 
     def compose(self) -> ComposeResult:
         agents = runner.task_agents(self.task_data, self.step_configs)
-        agent_values = [agents[step["id"]] for step in self.step_configs]
-        step_order = ", ".join(step["id"] for step in self.step_configs)
+        agent_values = list(agents.values())
+        step_order = ", ".join(agents) or "No OpenCode steps"
         run_steps = runner.task_run_step_ids(self.task_data) or []
 
         yield Vertical(
             Static(f"EDIT TASK: {self.task_data.get('id', '-')}", id="dialog_title", markup=False),
             Static("Workflow (empty = project default)", classes="label"),
             Input(value=str(self.task_data.get("workflow") or ""), id="workflow", classes="inp"),
-            Static("Agents (comma-separated, in step order)", classes="label"),
-            Input(value=", ".join(agent_values), id="agents", classes="inp"),
+            Static("OpenCode agents (comma-separated, in step order)", classes="label"),
+            Input(value=", ".join(agent_values), id="agents", classes="inp", disabled=not agents),
             Static("Run steps (comma-separated, empty = all/auto-resume)", classes="label"),
             Input(value=", ".join(run_steps), id="run_steps", classes="inp"),
             Horizontal(
@@ -246,15 +248,13 @@ class EditTaskScreen(ModalScreen[dict[str, Any] | None]):
             task = {**self.task_data, "workflow": event.value.strip() or None}
             self._workflow_value = event.value.strip()
             self.step_configs = self.context.steps(task)
-            self.query_one("#agents", Input).value = ", ".join(
-                step["agent"] for step in self.step_configs
-            )
+            agents = runner.task_agents({}, self.step_configs)
+            picker = self.query_one("#agents", Input)
+            picker.value = ", ".join(agents.values())
+            picker.disabled = not agents
             self.query_one("#run_steps", Input).value = ""
             self.query_one("#hint", Static).update(
-                "Order: "
-                + ", ".join(step["id"] for step in self.step_configs)
-                + "\n"
-                + self._catalog_hint()
+                "Order: " + (", ".join(agents) or "No OpenCode steps") + "\n" + self._catalog_hint()
             )
         except (OSError, ValueError, RuntimeError) as exc:
             self.notify(str(exc), severity="error")
@@ -284,9 +284,10 @@ class EditTaskScreen(ModalScreen[dict[str, Any] | None]):
             return
         raw_agents = self.query_one("#agents", Input).value
         agent_values = [item.strip() for item in raw_agents.split(",") if item.strip()]
-        if len(agent_values) != len(self.step_configs):
+        agent_steps = runner.task_agents({}, self.step_configs)
+        if len(agent_values) != len(agent_steps):
             self.notify(
-                f"Expected {len(self.step_configs)} agents, got {len(agent_values)}",
+                f"Expected {len(agent_steps)} OpenCode agents, got {len(agent_values)}",
                 severity="error",
             )
             return
@@ -303,9 +304,7 @@ class EditTaskScreen(ModalScreen[dict[str, Any] | None]):
         result: dict[str, Any] = {
             "id": str(self.task_data.get("id", "")),
             "workflow": workflow,
-            "agents": {
-                step["id"]: agent_values[index] for index, step in enumerate(self.step_configs)
-            },
+            "agents": dict(zip(agent_steps, agent_values, strict=True)),
             "run_steps": run_steps,
         }
         if not all(result["agents"].values()):
@@ -428,14 +427,31 @@ class EditStepsConfigScreen(ModalScreen[list[StepConfig] | None]):
         try:
             raw = self._read_editor_doc()
             configs = runner.normalize_step_configs(raw.get("steps"), "steps editor")
+            if self._codex_bindings(configs) != self._codex_bindings(self.step_configs):
+                raise ValueError("Use flowforge workflow save to change Codex runner bindings")
             if self.context and not self.context.legacy:
                 from flowforge_agents import validate_agents
 
-                validate_agents(self.context, [step["agent"] for step in configs])
+                validate_agents(
+                    self.context,
+                    [
+                        step["agent"]
+                        for step in configs
+                        if str(step.get("runner") or "opencode") == "opencode"
+                    ],
+                )
         except Exception as exc:
             self.notify(str(exc), severity="error")
             return
         self.dismiss(configs)
+
+    @staticmethod
+    def _codex_bindings(steps: list[StepConfig]) -> dict[str, tuple[str | None, str | None]]:
+        return {
+            step["id"]: (step.get("role"), step.get("native_binding"))
+            for step in steps
+            if step.get("runner") == "codex"
+        }
 
     def _add_step_template(self) -> None:
         try:
@@ -1091,28 +1107,37 @@ class ProjectTasksScreen(Screen):
         agents_lines: list[str] = []
         try:
             step_configs = self.context.steps(task)
-            effective_agents = runner.task_agents(task, step_configs)
             run_steps = runner.task_run_step_ids(task)
             run_step_set = set(run_steps or [])
-            for step in step_configs:
-                key = step["id"]
-                value = effective_agents[key]
-                model_override = str(step.get("model") or "").strip()
+            reports: dict[str, RunnerReport] = {}
+            entries = None
+            if any(step.get("runner", "opencode") == "opencode" for step in step_configs):
                 from flowforge_agents import catalog
 
                 entries = {item["id"]: item for item in catalog(self.context)}
-                agent_model = entries.get(value, {}).get("model")
-                model = model_override or agent_model or "OpenCode default"
-                model_source = (
-                    "step override" if model_override else ("agent" if agent_model else "OpenCode")
-                )
+            for step in step_configs:
+                key = step["id"]
+                snapshot = resolve_step(self.context, task, step, agent_catalog=entries)
+                name = snapshot.runner
+                if name not in reports:
+                    reports[name] = get_runner(name, context=self.context).probe(self.context)
+                report = reports[name]
+                availability = "available" if report.available else "; ".join(report.reasons)
+                source = snapshot.resolved_from.get("model", "unknown")
+                model = snapshot.model or "unknown"
+                if name == "codex":
+                    model_detail = f"requested {step.get('model') or model}, resolved unknown"
+                else:
+                    model_detail = f"resolved {model} ({source})"
                 active_marker = (
                     "" if run_steps is None or key in run_step_set else " [dim](skipped)[/dim]"
                 )
                 agents_lines.append(
                     f"[#6dd3ff]{escape(step['label'])}[/#6dd3ff] "
-                    f"[dim]({escape(key)})[/dim]: [#ffcc8a]{escape(value)}[/#ffcc8a] "
-                    f"[dim]model {escape(model)} ({escape(model_source)})[/dim]{active_marker}"
+                    f"[dim]({escape(key)})[/dim]: "
+                    f"[#ffcc8a]{escape(name)} / {escape(snapshot.native_binding)}[/#ffcc8a]"
+                    f"\n[dim]{escape(snapshot.role)} · {escape(availability)} · "
+                    f"model {escape(model_detail)}, observed unknown[/dim]{active_marker}"
                 )
         except (OSError, ValueError, RuntimeError) as exc:
             self.configuration_error = f"Configuration error: {exc}"

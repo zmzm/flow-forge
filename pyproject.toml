@@ -11,9 +11,13 @@ python_version = "3.10"
 files = [
     "flowforge_agents.py",
     "flowforge_cli.py",
+    "flowforge_codex.py",
     "flowforge_config.py",
     "flowforge_execution.py",
     "flowforge_requests.py",
+    "flowforge_runner_config.py",
+    "flowforge_runners.py",
+    "flowforge_attempts.py",
     "flowforge_service.py",
     "flowforge_inspection.py",
     "flowforge_models.py",
@@ -36,5 +40,11 @@ warn_unused_ignores = true
 show_error_codes = true
 
 [[tool.mypy.overrides]]
-module = ["flowforge_models", "flowforge_storage", "flowforge_workflows", "flowforge_opencode"]
+module = [
+    "flowforge_models",
+    "flowforge_runners",
+    "flowforge_storage",
+    "flowforge_workflows",
+    "flowforge_opencode",
+]
 disallow_untyped_defs = true
