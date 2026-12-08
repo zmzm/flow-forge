@@ -1,16 +1,21 @@
 """Optional Textual pilot checks; the headless suite does not require Textual."""
 
+import hashlib
 import json
 import threading
 import unittest
 from dataclasses import replace
 from unittest import mock
+from uuid import uuid4
 
 from tests import _bootstrap as _bootstrap
 
 # isort: split
 
+import flowforge_cli as cli
 import flowforge_config as config
+import flowforge_pool_models as models
+import flowforge_service as service
 import flowforge_storage as storage
 import flowforge_sync as discovery
 import pipeline_runner as pr
@@ -44,6 +49,118 @@ class ProjectUITests(ProjectCase, unittest.IsolatedAsyncioTestCase):
         )
         storage.atomic_json(self.root / "workflows" / "mixed.json", {"steps": steps})
         return replace(self.context, workflow="mixed")
+
+    def dependency_row(self):
+        self.task()
+        discovery.sync(self.context)
+        import flowforge_pool_migration as migration
+
+        migration.apply_import(self.context, actor="test")
+        rows = pr.read_tasks_jsonl(self.context.tasks_file)
+        task_ref = models.TaskRef.from_json(rows[0]["platform_task_ref"])
+        policy = rows[0]["platform_policy"]["pool"]
+        policy["dependencies"] = [
+            models.Dependency(
+                task_ref,
+                models.DependencySelector.exact(1, "0" * 64),
+            ).to_json()
+        ]
+        storage.write_tasks_jsonl(self.context.tasks_file, rows)
+        return rows[0]["id"]
+
+    async def test_pool_dependency_guard_blocks_cli_tui_and_api2_spawn(self):
+        task_id = self.dependency_row()
+        successful = pr.RunResult(True, task_id, None, None, "must not run")
+
+        with mock.patch.object(cli.Execution, "run_task", return_value=successful) as cli_run:
+            response = self.invoke("run", "--project", "one", "--task-id", task_id, expected=2)
+        cli_run.assert_not_called()
+        self.assertEqual(response["reason"], "configuration_error")
+
+        app = ui.TasksUI(self.context)
+        async with app.run_test() as pilot:
+            screen = app.screen
+            with mock.patch.object(ui.Execution, "run_task", return_value=successful) as ui_run:
+                screen._start_task_run(task_id)
+                await pilot.pause(0.2)
+            ui_run.assert_not_called()
+            self.assertFalse(screen.runner_active)
+
+        api = service.ExecutionAPI(self.base / "requests", {"one"})
+        self.addCleanup(api.close)
+        payload = {
+            "workflow": "task-execution",
+            "request_id": str(uuid4()),
+            "input": {
+                "project": "one",
+                "task_id": task_id,
+                "task_sha256": hashlib.sha256(self.task().read_bytes()).hexdigest(),
+            },
+        }
+        record_path = api.state / ("execution-" + payload["request_id"] + ".json")
+        with (
+            mock.patch.object(
+                service.subprocess,
+                "Popen",
+                side_effect=AssertionError("API 2 spawned a blocked task"),
+            ) as spawn,
+            self.assertRaises(service.Failure),
+        ):
+            api.submit(payload)
+        spawn.assert_not_called()
+        self.assertFalse(record_path.exists())
+
+    async def test_task_editor_preserves_policy_and_rejects_import_fence(self):
+        self.task()
+        discovery.sync(self.context)
+        import flowforge_pool_migration as migration
+
+        migration.apply_import(self.context, actor="test")
+        row = pr.read_tasks_jsonl(self.context.tasks_file)[0]
+        policy = row["platform_policy"]
+        app = ui.TasksUI(self.context)
+        async with app.run_test():
+            app.screen._save_edit_result(
+                {"id": row["id"], "agents": {"s0": "review"}, "run_steps": ["s0"]}
+            )
+        updated = pr.read_tasks_jsonl(self.context.tasks_file)[0]
+        self.assertEqual(updated["platform_policy"], policy)
+
+        fresh_workspace = self.base / "fresh-workspace"
+        fresh_workspace.mkdir()
+        fresh_inbox = self.base / "fresh-inbox"
+        fresh_inbox.mkdir()
+        self.register("two", fresh_workspace, fresh_inbox)
+        fresh_context = config.resolve_context("two")
+        fresh_task = fresh_inbox / "a" / "task.md"
+        fresh_task.parent.mkdir(parents=True, exist_ok=True)
+        fresh_task.write_text("# Fresh task")
+        discovery.sync(fresh_context)
+        fresh_row = pr.read_tasks_jsonl(fresh_context.tasks_file)[0]
+        with mock.patch.object(
+            migration,
+            "_publish_fence",
+            side_effect=self.crash_after_fence(),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "crash after durable intent"):
+                migration.apply_import(fresh_context, actor="tester")
+        fenced = fresh_context.tasks_file.read_bytes()
+        app = ui.TasksUI(fresh_context)
+        async with app.run_test():
+            with self.assertRaises(storage.QueueFenceError):
+                app.screen._save_edit_result({"id": fresh_row["id"], "agents": {"s0": "review"}})
+        self.assertEqual(fresh_context.tasks_file.read_bytes(), fenced)
+
+    def crash_after_fence(self):
+        import flowforge_pool_migration as migration
+
+        original = migration._publish_fence
+
+        def crashing(context, manifest):
+            original(context, manifest)
+            raise RuntimeError("crash after durable intent")
+
+        return crashing
 
     async def test_codex_agent_picker_does_not_assign_opencode_agent(self):
         self.task()

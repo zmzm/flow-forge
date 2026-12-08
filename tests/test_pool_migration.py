@@ -383,6 +383,80 @@ class ImportTests(PoolMigrationCase):
         self.assertEqual(self.queue_bytes(), committed)
         self.assertEqual(identity.read_identity(self.context), binding)
 
+    def test_import_fence_blocks_supported_writers(self):
+        migration = migration_module()
+        self.history_row()
+        original = self.queue_bytes()
+        task_id = self.rows()[0]["id"]
+        with mock.patch.object(
+            migration,
+            "_publish_fence",
+            side_effect=self.crash_after_publishing_fence(),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "crash after durable intent"):
+                migration.apply_import(self.context, actor="tester")
+        self.assertTrue(storage.queue_fence_path(self.context.tasks_file).is_file())
+
+        record = {"runner_schema_version": 1, "ref": {"attempt_id": "attempt-1"}}
+        source = self.inbox / "a" / "task.md"
+        source.write_text("# Changed during import\n")
+        self.addCleanup(source.write_text, "# A task")
+        writers = (
+            lambda: storage.update_task(self.context.tasks_file, task_id, {"status": "todo"}),
+            lambda: storage.append_history(self.context.tasks_file, task_id, {}),
+            lambda: storage.upsert_runner_history(
+                self.context.tasks_file, task_id, "attempt-1", record
+            ),
+            lambda: storage._persist_task_update(
+                self.context.tasks_file, task_id, {"status": "todo"}
+            ),
+            lambda: storage.recover_stale_running_tasks(self.context.tasks_file),
+            lambda: discovery.sync(self.context),
+            lambda: discovery._reset_task(self.context, task_id),
+        )
+        for writer in writers:
+            with self.subTest(writer=writer):
+                with self.assertRaises(storage.QueueFenceError):
+                    writer()
+                self.assertEqual(self.queue_bytes(), original)
+
+    def test_imported_override_without_dependencies_resolves_configured_runner(self):
+        migration = migration_module()
+        self.task()
+        discovery.sync(self.context)
+        storage.atomic_json(
+            self.root / "workflows" / "codex.json",
+            {
+                "steps": [
+                    {
+                        "id": "s0",
+                        "label": "Codex step",
+                        "runner": "codex",
+                        "role": "planner",
+                        "native_binding": "runtime",
+                    }
+                ]
+            },
+        )
+        context = dataclasses.replace(self.context, workflow="codex")
+        rows = self.rows()
+        rows[0]["platform_policy"] = {
+            "schema_version": 1,
+            "overrides": {
+                "runner": "codex",
+                "role": "planner",
+                "native_binding": "runtime",
+            },
+        }
+        storage.write_tasks_jsonl(context.tasks_file, rows)
+        migration.apply_import(context, actor="tester")
+        row = storage.read_tasks_jsonl(context.tasks_file)[0]
+        steps = context.steps(row)
+        snapshot = runner_config.resolve_step(context, row, steps[0])
+        self.assertEqual(snapshot.runner, "codex")
+        self.assertEqual(snapshot.role, "planner")
+        self.assertEqual(snapshot.native_binding, "runtime")
+
     def test_recovery_after_each_durable_phase(self):
         migration = migration_module()
         self.history_row()

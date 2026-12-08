@@ -180,10 +180,10 @@ def execute(args, context) -> tuple[dict, int]:
     try:
         if args.sync:
             sync(context)
-        execution.recover()
         report = preflight(context, args.task_id, comprehensive=False)
         if not report["ok"]:
             return {"reason": "configuration_error", **report}, 2
+        execution.recover()
         run_id = uuid.uuid4().hex
         outcome = hr.run_batch(
             config,

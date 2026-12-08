@@ -17,6 +17,7 @@ from typing import Any
 
 import pipeline_runner as pr
 from flowforge_execution import ConfigurationError
+from flowforge_storage import QueuePolicyError, require_legacy_admission
 from notifications import Notifier
 from notifications.base import parse_bool
 
@@ -238,6 +239,7 @@ def run_batch(
     outcomes: list[TaskOutcome] = []
     reason = "queue_empty"
     processed = 0
+    skipped_dependencies: set[str] = set()
 
     try:
         recovered = execution.recover() if execution else pr.recover_stale_running_tasks(tasks_file)
@@ -272,10 +274,15 @@ def run_batch(
         except (FileNotFoundError, ValueError) as exc:
             raise ValueError(f"Cannot read tasks file {tasks_file}: {exc}") from exc
 
+        candidates = (
+            tasks
+            if task_id is not None
+            else [task for task in tasks if str(task.get("id") or "") not in skipped_dependencies]
+        )
         idx = (
             pr.find_task_index(tasks, task_id)
             if task_id is not None
-            else pr.find_next_todo(tasks, max_month)
+            else pr.find_next_todo(candidates, max_month)
         )
         if idx is None:
             if single:
@@ -286,8 +293,17 @@ def run_batch(
                 reason = "queue_empty"
             break
 
-        task = tasks[idx]
+        task = candidates[idx]
         selected_id = str(task.get("id") or f"task{idx + 1}")
+        if task_id is None:
+            try:
+                require_legacy_admission(tasks_file, task)
+            except QueuePolicyError as exc:
+                if exc.reason != "pool_dependencies":
+                    raise
+                skipped_dependencies.add(selected_id)
+                logger.info("Task %s skipped: %s", selected_id, exc)
+                continue
         title = task_title(task, project_dir)
         logger.info("Task selected: %s", selected_id)
         notifier.task_started(

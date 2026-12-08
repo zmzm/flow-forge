@@ -51,6 +51,12 @@ class QueueFenceError(ValueError):
         super().__init__(message or reason)
 
 
+class QueuePolicyError(ValueError):
+    def __init__(self, reason: str, message: str | None = None):
+        self.reason = reason
+        super().__init__(message or reason)
+
+
 def _fence_path(path: Path) -> Path:
     queue = path.resolve()
     return queue.with_name(queue.name + ".flowforge-import-fence")
@@ -139,6 +145,53 @@ def require_queue_writable(queue_path: Path) -> None:
         raise QueueFenceError(reason, f"import fence blocks queue writes: {error}") from error
 
     raise QueueFenceError("import_fence", f"Queue has an active import fence: {fence}")
+
+
+def _validate_platform_row(task: Mapping[str, Any]) -> None:
+    from flowforge_pool_models import TaskRef
+    from flowforge_runner_config import decode_task_platform_policy
+
+    try:
+        decoded = decode_task_platform_policy(task)
+    except ValueError as error:
+        raise QueuePolicyError("invalid_platform_policy", str(error)) from error
+    has_ref = "platform_task_ref" in task
+    has_version = "platform_schema_version" in task
+    has_pool = decoded.pool is not None
+    if not (has_ref or has_version or has_pool):
+        return
+    if decoded.pool is None or not has_ref or not has_version:
+        raise QueuePolicyError(
+            "invalid_platform_policy",
+            "platform rows require platform_task_ref, platform_schema_version and pool policy",
+        )
+    try:
+        TaskRef.from_json(task["platform_task_ref"])
+        from flowforge_pool_migration import TaskPolicy
+
+        TaskPolicy.from_json(decoded.pool)
+    except ValueError as error:
+        raise QueuePolicyError("invalid_platform_policy", str(error)) from error
+
+
+def validate_queue_rows_for_write(tasks: Iterable[Mapping[str, Any]]) -> None:
+    for task in tasks:
+        _validate_platform_row(task)
+
+
+def require_legacy_admission(queue_path: Path, task: Mapping[str, Any]) -> None:
+    """Reject pool rows that legacy CLI/TUI/API admission cannot authorize."""
+    require_queue_writable(queue_path)
+    _validate_platform_row(task)
+    from flowforge_pool_migration import TaskPolicy
+    from flowforge_runner_config import decode_task_platform_policy
+
+    pool = decode_task_platform_policy(task).pool
+    if pool is not None and TaskPolicy.from_json(pool).dependencies:
+        raise QueuePolicyError(
+            "pool_dependencies",
+            "Task has unresolved platform dependencies; use platform admission",
+        )
 
 
 @contextmanager
@@ -242,6 +295,7 @@ def update_task(
     with file_transaction(path):
         require_queue_writable(path)
         tasks = read_tasks_jsonl(path)
+        validate_queue_rows_for_write(tasks)
         index = find_task_index(tasks, task_id)
         if index is None:
             raise ValueError(f"Task no longer exists: {task_id}")
@@ -258,6 +312,7 @@ def append_history(path: Path, task_id: str, attempt: dict) -> None:
     with file_transaction(path):
         require_queue_writable(path)
         tasks = read_tasks_jsonl(path)
+        validate_queue_rows_for_write(tasks)
         index = find_task_index(tasks, task_id)
         if index is not None:
             tasks[index].setdefault("history", []).append(attempt)
@@ -276,6 +331,7 @@ def upsert_runner_history(
     with file_transaction(path):
         require_queue_writable(path)
         tasks = read_tasks_jsonl(path)
+        validate_queue_rows_for_write(tasks)
         index = find_task_index(tasks, task_id)
         if index is None:
             raise ValueError(f"Task no longer exists: {task_id}")
@@ -320,6 +376,7 @@ def read_tasks_jsonl(path: Path) -> list[dict[str, Any]]:
 
 def write_tasks_jsonl(path: Path, tasks: list[dict[str, Any]]) -> None:
     require_queue_writable(path)
+    validate_queue_rows_for_write(tasks)
     _write_tasks_jsonl_unchecked(path, tasks)
 
 
@@ -338,6 +395,7 @@ def _persist_task_update(path: Path, task_id: str, updates: dict[str, Any]) -> N
     with file_transaction(path):
         require_queue_writable(path)
         tasks = read_tasks_jsonl(path)
+        validate_queue_rows_for_write(tasks)
         pos = find_task_index(tasks, task_id)
         if pos is None:
             tasks.append({"id": task_id})
@@ -360,6 +418,7 @@ def recover_stale_running_tasks(
     with file_transaction(path):
         require_queue_writable(path)
         tasks = read_tasks_jsonl(path)
+        validate_queue_rows_for_write(tasks)
         recovered = []
         for task in tasks:
             if task.get("status") == "running" and task.get("id") not in excluded_task_ids:

@@ -45,7 +45,12 @@ from flowforge_runners import (
     SessionRef,
     project_legacy_event,
 )
-from flowforge_storage import _persist_task_update, find_task_index, read_tasks_jsonl
+from flowforge_storage import (
+    _persist_task_update,
+    find_task_index,
+    read_tasks_jsonl,
+    require_legacy_admission,
+)
 from flowforge_storage import acquire_lock as acquire_lock
 from flowforge_storage import recover_stale_running_tasks as recover_stale_running_tasks
 from flowforge_storage import release_lock as release_lock
@@ -707,6 +712,7 @@ def run_selected_task(
         raise ValueError(f"Task source disappeared; sync before running: {selected_id}")
     if task.get("source_changed"):
         raise ValueError(f"Task source changed; explicitly reset before running: {selected_id}")
+    require_legacy_admission(tasks_file, task)
     all_steps = build_pipeline_steps(
         task=task,
         task_file=task_file,

@@ -25,7 +25,12 @@ from flowforge_runners import (
     RunnerResult,
     get_runner,
 )
-from flowforge_storage import ExecutionLocks, acquire_execution, append_history
+from flowforge_storage import (
+    ExecutionLocks,
+    acquire_execution,
+    append_history,
+    require_legacy_admission,
+)
 
 
 class ConfigurationError(ValueError):
@@ -129,6 +134,10 @@ def preflight(
                 raise ValueError(f"Task id not found: {task_id}")
             tasks = [tasks[index]] if index is not None else []
         for task in tasks:
+            try:
+                require_legacy_admission(context.tasks_file, task)
+            except ValueError as exc:
+                issues.append(f"{task['id']}: {exc}")
             path = pr.resolve_file(task["task_file"], context.workspace)
             if not path.is_file() or task.get("source_missing"):
                 issues.append(f"{task['id']}: source missing: {path}")
@@ -215,6 +224,11 @@ class Execution:
     ) -> pr.RunResult:
         """Run one task; fresh_session resumes failed work without its old conversation."""
         try:
+            rows = pr.read_tasks_jsonl(self.context.tasks_file)
+            index = pr.find_task_index(rows, task_id)
+            if index is None:
+                raise ValueError(f"Task id not found: {task_id}")
+            require_legacy_admission(self.context.tasks_file, rows[index])
             assert_dispatch_allowed(self.context, task_id, lease=self._require_open())
         except (OSError, ValueError) as exc:
             raise ConfigurationError(str(exc)) from exc
@@ -275,6 +289,15 @@ class Execution:
                         for entry in row.get("history", [])
                     )
                 ):
+                    typed_entry = next(
+                        (
+                            entry
+                            for entry in row.get("history", [])
+                            if isinstance(entry, dict)
+                            and entry.get("ref", {}).get("attempt_id") == typed_attempt_id
+                        ),
+                        None,
+                    )
                     append_history(
                         self.context.tasks_file,
                         task_id,
@@ -293,6 +316,12 @@ class Execution:
                             "session_strategy": attempt.get("session_strategy"),
                             "previous_session_id": attempt.get("previous_session_id"),
                             "duration_sec": time.monotonic() - started,
+                            **(
+                                {"platform_run_id": typed_entry["platform_run_id"]}
+                                if typed_entry is not None
+                                and typed_entry.get("platform_run_id") is not None
+                                else {}
+                            ),
                         },
                     )
 
