@@ -207,6 +207,28 @@ class ImportTests(PoolMigrationCase):
                 self.assertEqual(self.queue_bytes(), original_queue)
                 self.assertEqual(self.identity_path.read_bytes(), original_identity)
 
+    def test_manifest_invalid_digest_is_migration_error(self):
+        migration = migration_module()
+        self.history_row()
+
+        with mock.patch.object(
+            migration,
+            "_publish_fence",
+            side_effect=self.crash_after_publishing_fence(),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "crash after durable intent"):
+                migration.apply_import(self.context, actor="tester")
+
+        manifest = migration._load_manifest_from_fence(self.context)
+        queue_record = manifest["queue"]
+        assert isinstance(queue_record, dict)
+        queue_record["original_hash"] = "not-a-digest"
+        storage.atomic_json(migration._manifest_path(self.context, str(manifest["id"])), manifest)
+
+        with self.assertRaisesRegex(ValueError, "manifest queue original_hash") as raised:
+            migration.recover_import(self.context, action="resume", actor="recovery")
+        self.assertEqual(raised.exception.reason, "invalid_manifest")
+
     def test_stale_identity_is_rejected_as_authority(self):
         migration = migration_module()
         self.history_row()
@@ -591,6 +613,93 @@ class ImportTests(PoolMigrationCase):
         with self.assertRaisesRegex(ValueError, "identity belongs") as raised:
             migration.rebind_identity(moved_context, expected=mismatched, actor="x", reason="x")
         self.assertEqual(raised.exception.reason, "binding_mismatch")
+        self.assertEqual(identity.read_identity(moved_context), result)
+
+    def test_rebind_audit_failure_preserves_identity_and_retry_is_idempotent(self):
+        migration = migration_module()
+        self.history_row()
+        migration.apply_import(self.context, actor="tester")
+        old = identity.read_identity(self.context)
+        original_identity = self.identity_path.read_bytes()
+
+        moved_workspace = self.base / "moved-workspace"
+        moved_workspace.mkdir()
+        moved_queue = self.base / "moved-queue.jsonl"
+        moved_queue.write_bytes(self.queue_bytes())
+        config_data = config.read_object(self.context.config_file)
+        config_data.pop("tasks_dir", None)
+        config_data["workspace"] = str(moved_workspace)
+        config_data["tasks_file"] = str(moved_queue)
+        storage.atomic_json(self.context.config_file, config_data)
+        moved_context = config.resolve_context("one")
+        audit_path = identity.identity_path(moved_context).parent / "identity-rebinds.json"
+
+        audit_path.write_text("{", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "invalid identity rebind") as raised:
+            migration.rebind_identity(
+                moved_context, expected=old, actor="operator", reason="host move"
+            )
+        self.assertEqual(raised.exception.reason, "invalid_rebind_record")
+        self.assertEqual(self.identity_path.read_bytes(), original_identity)
+
+        audit_path.unlink()
+        with mock.patch.object(migration, "_atomic_json", side_effect=OSError("audit unavailable")):
+            with self.assertRaisesRegex(OSError, "audit unavailable"):
+                migration.rebind_identity(
+                    moved_context, expected=old, actor="operator", reason="host move"
+                )
+        self.assertEqual(self.identity_path.read_bytes(), original_identity)
+        self.assertFalse(audit_path.exists())
+
+        with mock.patch.object(storage, "atomic_json", side_effect=OSError("identity unavailable")):
+            with self.assertRaisesRegex(OSError, "identity unavailable"):
+                migration.rebind_identity(
+                    moved_context, expected=old, actor="operator", reason="host move"
+                )
+        self.assertEqual(self.identity_path.read_bytes(), original_identity)
+        records = json.loads(audit_path.read_text(encoding="utf-8"))["records"]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["state"], "intent")
+
+        result = migration.rebind_identity(
+            moved_context, expected=old, actor="operator", reason="host move"
+        )
+        records = json.loads(audit_path.read_text(encoding="utf-8"))["records"]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["state"], "intent")
+        self.assertEqual(identity.read_identity(moved_context), result)
+
+    def test_rebind_rejects_nonempty_unbound_destination_but_allows_empty(self):
+        migration = migration_module()
+        self.history_row()
+        migration.apply_import(self.context, actor="tester")
+        old = identity.read_identity(self.context)
+        original_identity = self.identity_path.read_bytes()
+
+        moved_workspace = self.base / "moved-workspace"
+        moved_workspace.mkdir()
+        moved_queue = self.base / "moved-queue.jsonl"
+        moved_queue.write_text(
+            json.dumps({"id": "native", "task_file": "native"}) + "\n", encoding="utf-8"
+        )
+        config_data = config.read_object(self.context.config_file)
+        config_data.pop("tasks_dir", None)
+        config_data["workspace"] = str(moved_workspace)
+        config_data["tasks_file"] = str(moved_queue)
+        storage.atomic_json(self.context.config_file, config_data)
+        moved_context = config.resolve_context("one")
+
+        with self.assertRaisesRegex(ValueError, "destination queue is unbound") as raised:
+            migration.rebind_identity(
+                moved_context, expected=old, actor="operator", reason="host move"
+            )
+        self.assertEqual(raised.exception.reason, "destination_data_mismatch")
+        self.assertEqual(self.identity_path.read_bytes(), original_identity)
+
+        moved_queue.write_bytes(b"")
+        result = migration.rebind_identity(
+            moved_context, expected=old, actor="operator", reason="host move"
+        )
         self.assertEqual(identity.read_identity(moved_context), result)
 
 

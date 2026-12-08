@@ -32,6 +32,13 @@ def _validate_digest(value: object, label: str) -> str:
     return value
 
 
+def _validate_manifest_digest(value: object, label: str) -> str:
+    try:
+        return _validate_digest(value, label)
+    except ValueError as error:
+        raise MigrationError("invalid_manifest", str(error)) from error
+
+
 @dataclass(frozen=True)
 class TaskProfile:
     name: str
@@ -368,7 +375,10 @@ def _build_target_rows(
 
 def _manifest_uuids(manifest: dict[str, object]) -> set[str]:
     values: set[str] = set()
-    binding = models.IdentityBinding.from_json(manifest["binding"])
+    try:
+        binding = models.IdentityBinding.from_json(manifest["binding"])
+    except (ValueError, TypeError) as error:
+        raise MigrationError("invalid_manifest", str(error)) from error
     values.update(str(binding.project_id), str(binding.workspace_id), str(binding.queue_id))
     runs = manifest.get("runs", {})
     assert isinstance(runs, dict)
@@ -478,7 +488,10 @@ def _validate_manifest(context: config.RuntimeContext, manifest: object) -> dict
         raise MigrationError("invalid_manifest", "invalid manifest id") from error
     if manifest["project"] != context.project_id:
         raise MigrationError("project_mismatch", "manifest belongs to another project")
-    binding = models.IdentityBinding.from_json(manifest["binding"])
+    try:
+        binding = models.IdentityBinding.from_json(manifest["binding"])
+    except (ValueError, TypeError) as error:
+        raise MigrationError("invalid_manifest", str(error)) from error
     try:
         identity.validate_binding(context, binding)
     except identity.IdentityConflict as error:
@@ -517,11 +530,11 @@ def _validate_manifest(context: config.RuntimeContext, manifest: object) -> dict
     identity_target_hash = manifest_identity["target_hash"]
     if not isinstance(queue_hash, str) or not isinstance(queue_target_hash, str):
         raise MigrationError("invalid_manifest", "invalid queue hashes")
-    _validate_digest(queue_hash, "manifest queue original_hash")
-    _validate_digest(queue_target_hash, "manifest queue target_hash")
+    _validate_manifest_digest(queue_hash, "manifest queue original_hash")
+    _validate_manifest_digest(queue_target_hash, "manifest queue target_hash")
     if identity_hash is not None:
-        _validate_digest(identity_hash, "manifest identity original_hash")
-    _validate_digest(identity_target_hash, "manifest identity target_hash")
+        _validate_manifest_digest(identity_hash, "manifest identity original_hash")
+    _validate_manifest_digest(identity_target_hash, "manifest identity target_hash")
     backup = Path(str(queue["backup_locator"]))
     identity_backup = Path(str(manifest_identity["backup_locator"]))
     if not backup.is_file() or _file_digest(backup) != queue_hash:
@@ -1140,7 +1153,12 @@ def _record_rebind(
     records: dict[str, object] = {"schema_version": 1}
     entries: list[object] = []
     if path.is_file():
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+            raise MigrationError(
+                "invalid_rebind_record", "invalid identity rebind records"
+            ) from error
         if (
             not isinstance(raw, dict)
             or type(raw.get("schema_version")) is not int
@@ -1153,15 +1171,38 @@ def _record_rebind(
         if not isinstance(raw_entries, list):
             raise MigrationError("invalid_rebind_record", "invalid identity rebind records")
         entries = list(raw_entries)
-    entries.append(
-        {
-            "schema_version": 1,
-            "actor": actor,
-            "reason": reason,
-            "expected": expected.to_json(),
-            "replacement": replacement.to_json(),
-        }
-    )
+    intent = {
+        "schema_version": 1,
+        "actor": actor,
+        "reason": reason,
+        "expected": expected.to_json(),
+        "replacement": replacement.to_json(),
+        "state": "intent",
+    }
+    intent_keys = set(intent)
+    exact_intent = False
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != intent_keys:
+            raise MigrationError("invalid_rebind_record", "invalid identity rebind intent")
+        if (
+            type(entry.get("schema_version")) is not int
+            or entry.get("schema_version") != 1
+            or not isinstance(entry.get("actor"), str)
+            or not entry.get("actor")
+            or not isinstance(entry.get("reason"), str)
+            or not entry.get("reason")
+            or entry.get("state") != "intent"
+        ):
+            raise MigrationError("invalid_rebind_record", "invalid identity rebind intent")
+        try:
+            models.IdentityBinding.from_json(entry.get("expected"))
+            models.IdentityBinding.from_json(entry.get("replacement"))
+        except (ValueError, TypeError) as error:
+            raise MigrationError("invalid_rebind_record", str(error)) from error
+        exact_intent = exact_intent or entry == intent
+    if exact_intent:
+        return
+    entries.append(dict(intent))
     _atomic_json(path, {**records, "records": entries})
 
 
@@ -1172,6 +1213,8 @@ def _assert_destination_rows(
         raise MigrationError("destination_queue_missing", "rebind destination queue is missing")
     tasks = storage.read_tasks_jsonl(context.tasks_file)
     platform_rows = [row for row in tasks if "platform_task_ref" in row]
+    if tasks and not platform_rows:
+        raise MigrationError("destination_data_mismatch", "destination queue is unbound")
     if not platform_rows:
         return
     if len(platform_rows) != len(tasks):
@@ -1223,7 +1266,6 @@ def rebind_identity(
                     raise MigrationError(error.reason, str(error)) from error
                 _assert_destination_rows(context, destination)
                 storage.require_queue_writable(context.tasks_file)
-                storage.atomic_json(identity.identity_path(context), destination.to_json())
                 _record_rebind(
                     context,
                     expected,
@@ -1231,6 +1273,7 @@ def rebind_identity(
                     actor=actor,
                     reason=reason,
                 )
+                storage.atomic_json(identity.identity_path(context), destination.to_json())
                 return destination
     finally:
         lease.close()
