@@ -11,6 +11,7 @@ from tests import _bootstrap as _bootstrap
 # isort: split
 
 import flowforge_config as config
+import flowforge_storage as storage
 import flowforge_sync as discovery
 import pipeline_runner as pr
 from tests.support.projects import ROOT, ProjectCase
@@ -21,7 +22,7 @@ except ImportError:
     Input = None
 
 if Input is not None:
-    from textual.widgets import DataTable, RichLog, Static
+    from textual.widgets import DataTable, RichLog, Static, TextArea
 
     import flowforge_navigation_ui as navigation_ui
     import flowforge_ui as ui
@@ -29,6 +30,75 @@ if Input is not None:
 
 @unittest.skipIf(Input is None, "Textual is optional; run with the UI virtual environment")
 class ProjectUITests(ProjectCase, unittest.IsolatedAsyncioTestCase):
+    def mixed_workflow_context(self):
+        steps = self.workflow("mixed")
+        steps.append(
+            {
+                "id": "codex-step",
+                "label": "[bold]Codex fixture[/bold]",
+                "runner": "codex",
+                "role": "planner",
+                "native_binding": "runtime",
+                "model": "[red]fixture/model[/red]",
+            }
+        )
+        storage.atomic_json(self.root / "workflows" / "mixed.json", {"steps": steps})
+        return replace(self.context, workflow="mixed")
+
+    async def test_codex_agent_picker_does_not_assign_opencode_agent(self):
+        self.task()
+        discovery.sync(self.context)
+        task = pr.read_tasks_jsonl(self.context.tasks_file)[0]
+        app = ui.TasksUI(self.context)
+        async with app.run_test() as pilot:
+            results = []
+            screen = ui.EditTaskScreen(task, self.mixed_workflow_context())
+            app.push_screen(screen, results.append)
+            await pilot.pause()
+            self.assertEqual(screen.query_one("#agents", Input).value, "review")
+            screen._save()
+            await pilot.pause()
+            self.assertEqual(results[0]["agents"], {"s0": "review"})
+
+    async def test_task_details_escape_runner_metadata(self):
+        self.task()
+        discovery.sync(self.context)
+        task = pr.read_tasks_jsonl(self.context.tasks_file)[0]
+        app = ui.TasksUI(self.context)
+        async with app.run_test():
+            screen = app.screen
+            screen.context = self.mixed_workflow_context()
+            details = screen.query_one("#details", Static)
+            with mock.patch.object(details, "update") as update:
+                screen._render_details(task)
+            markup = update.call_args.args[0]
+            self.assertIn(r"\[bold]Codex fixture\[/bold]", markup)
+            self.assertIn(r"\[red]fixture/model\[/red]", markup)
+            self.assertIn("observed unknown", markup)
+
+    async def test_codex_workflow_edit_preserves_fields(self):
+        context = self.mixed_workflow_context()
+        original = context.steps()
+        app = ui.TasksUI(self.context)
+        async with app.run_test() as pilot:
+            results = []
+            screen = ui.EditStepsConfigScreen(context)
+            app.push_screen(screen, results.append)
+            await pilot.pause()
+            editor = screen.query_one("#steps_editor", TextArea)
+            rebound = [dict(step) for step in original]
+            rebound[1]["role"] = "implementer"
+            editor.text = json.dumps({"steps": rebound})
+            screen._save()
+            await pilot.pause()
+            self.assertEqual(results, [])
+            self.assertIs(app.screen, screen)
+            original[1]["label"] = "New label"
+            editor.text = json.dumps({"steps": original})
+            screen._save()
+            await pilot.pause()
+            self.assertEqual(results[0], original)
+
     async def test_back_is_blocked_until_run_finalizes(self):
         self.task()
         discovery.sync(self.context)

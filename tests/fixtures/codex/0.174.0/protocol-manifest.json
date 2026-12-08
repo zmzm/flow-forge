@@ -1,0 +1,49 @@
+{
+  "protocol_version": 2,
+  "codex_version": "0.174.0",
+  "schema_source": "codex app-server generate-json-schema (offline local generation, 2026-12-07)",
+  "fixture_policy": "sanitized synthetic transcripts only; no config, auth, prompts, network, or native inference",
+  "schemas": {
+    "v1/InitializeParams.json": "c608ff6bdd94e661423dca9b44cd1dcea7eac610f74e1310284c61eab64280bc",
+    "v1/InitializeResponse.json": "62ad689c2cb6379913c1d72749cfd8de5089d35760214123518eb92eef11acc9",
+    "v2/ConfigReadParams.json": "257c54a423b47c1d209ff1076765a1564d82322fd5161670fd489a2874de1bac",
+    "v2/ConfigReadResponse.json": "00cca7e1a9fb756a893ca0cb274e66bdb6d0d9d5e3402e33d75f1423a99c0dbb",
+    "v2/ThreadStartParams.json": "e9c6d3cc18d049bfbc0249add3808fb8e5a27e1a0b5a423767aafbc3859a9428",
+    "v2/ThreadStartResponse.json": "2e8bb865278aa5ca61695b181e66d1ec35f2b059f99f7d3d1a5066b2722373bf",
+    "v2/ThreadResumeParams.json": "cb2daef3e452f9dcb6cdd7a7a389b866ac486614558a46f3ec5538f3fe3b3ea1",
+    "v2/ThreadResumeResponse.json": "332832ebbbab2374929275b986c317e8bea846fba717126aa6f85b9b6d5b6ee2",
+    "v2/ThreadReadParams.json": "dfe040c6ac71d30795b8be3f3ff232e66f362a37f883b491e5d1ea367f470db4",
+    "v2/ThreadReadResponse.json": "ed9d9e2514a28db828e2bb981ef7747e37f9b51499e5df2e6dad223e9abe25ab",
+    "v2/TurnStartParams.json": "7306e8a95152f1071b0fb8bcc22da20a798ae34c1c57b6d26dfafc2c2b47ee9e",
+    "v2/TurnStartResponse.json": "24b1d4daface084baa8260025726b11d97676a4b1c6f005f571e3a5ba931d224",
+    "v2/TurnInterruptParams.json": "6dff382dae73d1dbc58406ed045605f647e7a49660e2540fbd2c6c24d60c5f2b",
+    "v2/TurnInterruptResponse.json": "531de6be06fe979b5963f249bab82498a175e614bf65ac12fb2e849dfe60bcf1",
+    "v2/TurnCompletedNotification.json": "a6af9794f1dd015d4a0c82d87e3e7a1c414d4f6fe62315936cd14e8d9961b049",
+    "CommandExecutionRequestApprovalParams.json": "70cbd93a2bef34dfeb082baf2185a2d03e370b54041ef46035db474ca5343c55",
+    "CommandExecutionRequestApprovalResponse.json": "6d0767113e22f311381809b6b236b0dde2b99b01992879c26bf7b1ea0e003cb7",
+    "FileChangeRequestApprovalParams.json": "13848b26814c286ad6425a20d01c1691c86790e1f9e2529399677a8a22fe0d18",
+    "FileChangeRequestApprovalResponse.json": "b95b03ee6be674e25cee2e863cc135a28620e1070addd2f34685aadee27cde08",
+    "PermissionsRequestApprovalParams.json": "c11fbe632472ab0923aba5c0a53da3d6d86929bcd5c78e7c13c51c6b2db508ff",
+    "PermissionsRequestApprovalResponse.json": "23f3f24e9dbf35db3e0b85703f0d934da5a1cff3cbb611fba8bcd41f3b4a04b0",
+    "ToolRequestUserInputParams.json": "fda15b62e7446105b59c8ed85c908abed2a47db70653e57c92c47a2f204fa77a",
+    "ToolRequestUserInputResponse.json": "5073b245f741fa8ce62ec52e4dd1809b7831f9c4284c279a78abc9b171f8e3f2",
+    "McpServerElicitationRequestParams.json": "8472815d510090e3c9c0c2f41d0020867c80b947cb40527736b17165dec8ee32",
+    "McpServerElicitationRequestResponse.json": "792a012fdfe53ac211575a6c37ffbd492be848d15cb313d1bb4b534ade1f54ac",
+    "ApplyPatchApprovalParams.json": "179d91081c3c84d0f79fc544a3d6d423f280c0f9d93512cdd0344c80e09b99a3",
+    "ApplyPatchApprovalResponse.json": "a5e145b4794ea91da6eb478626fac96bbbd4485c3399fabd1c9972d53d2d9010"
+  },
+  "fixtures": {
+    "success.jsonl": {
+      "description": "synthetic successful initialize/thread/turn transcript",
+      "sha256": "e8e3c1875a11a4e96511bfc724eba79626be2611066531cfed5c2a676e54a749"
+    },
+    "interrupt.jsonl": {
+      "description": "synthetic interrupted turn transcript",
+      "sha256": "8314de805ff1b9a76628722fa02b500447b4c24f23fbaa5ce8e9350fbba15936"
+    },
+    "requests.jsonl": {
+      "description": "synthetic unsupported interaction transcript",
+      "sha256": "7eebcc223eaa407b2def9905672b3fc3327dadd8a640cb3467618828bd794ea7"
+    }
+  }
+}

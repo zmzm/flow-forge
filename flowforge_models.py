@@ -14,12 +14,16 @@ EventCallback = Callable[[Event], None] | None
 class _StepRequired(TypedDict):
     id: str
     label: str
-    agent: str
 
 
 class StepConfig(_StepRequired, total=False):
+    agent: str
     model: str
     agents: list[str]
+    runner: str
+    role: str
+    native_binding: str
+    requires: list[str]
 
 
 class ToolFailure(TypedDict):

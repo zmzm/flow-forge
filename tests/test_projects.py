@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 import unittest
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from unittest import mock
 
@@ -73,6 +73,34 @@ class ConfigurationTests(ProjectCase):
         self.assertTrue(result.month_gate)
         self.assertEqual(result.workspace, self.workspace)
         self.assertEqual(result.runs_dir, (Path.cwd() / "relative-runs").resolve())
+
+    def test_codex_configuration_precedence_and_environment_immutable(self):
+        central_home = self.base / "central-codex"
+        project_home = self.base / "project-codex"
+        cli_home = self.base / "cli-codex"
+        central_binary = self.base / "central-codex-bin"
+        project_binary = self.base / "project-codex-bin"
+        storage.atomic_json(
+            self.root / "config.json",
+            {"defaults": {"codex_bin": str(central_binary), "codex_home": str(central_home)}},
+        )
+        raw = config.read_object(self.context.config_file)
+        raw.update({"codex_bin": str(project_binary), "codex_home": str(project_home)})
+        storage.atomic_json(self.context.config_file, raw)
+
+        original_environment = dict(os.environ)
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.base / "process-home")}):
+            project_context = config.resolve_context("one")
+            cli_context = config.resolve_context("one", overrides={"codex_home": str(cli_home)})
+
+        self.assertEqual(project_context.codex, str(project_binary))
+        self.assertEqual(project_context.codex_home, project_home)
+        self.assertEqual(project_context.codex_source, "project")
+        self.assertEqual(cli_context.codex_home, cli_home)
+        self.assertEqual(cli_context.codex_home_source, "cli")
+        self.assertEqual(os.environ, original_environment)
+        with self.assertRaises(FrozenInstanceError):
+            project_context.codex_home = cli_home
 
     def test_missing_or_ambiguous_project_does_not_guess(self):
         self.invoke("run", "--project", "missing", expected=2)

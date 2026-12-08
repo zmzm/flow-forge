@@ -35,6 +35,8 @@ def selection(parser):
     parser.add_argument("--runs-dir", type=Path)
     parser.add_argument("--step-timeout", type=int)
     parser.add_argument("--heartbeat", type=int)
+    parser.add_argument("--codex-bin")
+    parser.add_argument("--codex-home", type=Path)
 
 
 def output_option(parser):
@@ -117,24 +119,34 @@ def parser():
         if name == "save":
             cmd.add_argument("--from-file", required=True, type=Path)
             cmd.add_argument("--replace", action="store_true")
+    runner = sub.add_parser("runner", help="Inspect runner availability for a selected project")
+    runners = runner.add_subparsers(dest="action", required=True)
+    for action in ("list", "show"):
+        cmd = runners.add_parser(action)
+        if action == "show":
+            cmd.add_argument("runner", choices=("opencode", "codex"))
+        selection(cmd)
+        output_option(cmd)
     return root
+
+
+def configuration_overrides(args: argparse.Namespace) -> dict:
+    return {
+        "workflow_override": args.workflow,
+        "workspace": args.workspace,
+        "tasks_file": args.tasks_file,
+        "runs_dir": args.runs_dir,
+        "step_timeout": args.step_timeout,
+        "heartbeat": args.heartbeat,
+        "codex_bin": args.codex_bin,
+        "codex_home": args.codex_home,
+    }
 
 
 def context_for(args, allow_legacy=False):
     if not args.project and not args.project_config and not allow_legacy:
         raise ValueError("Select --project or --project-config explicitly")
-    return resolve_context(
-        args.project,
-        args.project_config,
-        {
-            "workflow_override": args.workflow,
-            "workspace": args.workspace,
-            "tasks_file": args.tasks_file,
-            "runs_dir": args.runs_dir,
-            "step_timeout": args.step_timeout,
-            "heartbeat": args.heartbeat,
-        },
-    )
+    return resolve_context(args.project, args.project_config, configuration_overrides(args))
 
 
 def execute(args, context) -> tuple[dict, int]:
@@ -197,6 +209,32 @@ def dispatch(args, allow_legacy=False):
     from flowforge_agents import catalog, import_library
     from flowforge_storage import atomic_json, file_transaction
     from flowforge_sync import reset_task, sync
+
+    if args.command == "runner":
+        from flowforge_runners import get_runner
+
+        context = context_for(args)
+        names = ("opencode", "codex") if args.action == "list" else (args.runner,)
+        reports = []
+        for name in names:
+            report = get_runner(name, context=context).probe(context)
+            reports.append(
+                {
+                    "schema_version": 1,
+                    "runner": name,
+                    "available": report.available,
+                    "reasons": list(report.reasons),
+                    "version": report.version or "unknown",
+                    "capabilities": {
+                        key: asdict(value) for key, value in report.capabilities.items()
+                    },
+                }
+            )
+        return (
+            ({"runners": reports} if args.action == "list" else {"runner": reports[0]}),
+            0,
+            context,
+        )
 
     context = None
     if args.command == "project":
@@ -302,7 +340,7 @@ def dispatch(args, allow_legacy=False):
         if lock is None:
             return {"reason": "busy", "busy": True}, 0, context
         try:
-            reset_task(context, args.task_id)
+            reset_task(context, args.task_id, lease=lock)
         finally:
             lock.close()
         return {"reset": args.task_id}, 0, context
@@ -355,14 +393,7 @@ def ui_main(argv=None) -> int:
 
 def _launch_ui(args: argparse.Namespace, *, menu: bool) -> int:
     try:
-        overrides = {
-            "workspace": args.workspace,
-            "tasks_file": args.tasks_file,
-            "runs_dir": args.runs_dir,
-            "workflow_override": args.workflow,
-            "step_timeout": args.step_timeout,
-            "heartbeat": args.heartbeat,
-        }
+        overrides = configuration_overrides(args)
         if menu and any(value is not None for value in overrides.values()):
             raise ValueError("Project-specific overrides require --project or --project-config")
         context = None if menu else resolve_context(args.project, args.project_config, overrides)

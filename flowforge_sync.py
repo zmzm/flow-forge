@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 import flowforge_storage as storage
+from flowforge_attempts import assert_dispatch_allowed
+from flowforge_config import RuntimeContext
 from flowforge_storage import file_transaction, validate_queue
 
 
@@ -116,8 +118,22 @@ def sync(context, dry_run: bool = False) -> SyncReport:
         return report
 
 
-def reset_task(context, task_id: str) -> None:
+def reset_task(
+    context: RuntimeContext, task_id: str, *, lease: storage.ExecutionLocks | None = None
+) -> None:
     """Explicit source-change policy: retain history, invalidate outputs and session."""
+    active = lease if lease is not None else storage.acquire_execution(context)
+    if active is None:
+        raise ValueError("Cannot reset a task while execution is active")
+    try:
+        assert_dispatch_allowed(context, task_id, lease=active)
+        _reset_task(context, task_id)
+    finally:
+        if lease is None:
+            active.close()
+
+
+def _reset_task(context: RuntimeContext, task_id: str) -> None:
     import shutil
     import uuid
     from datetime import datetime, timezone

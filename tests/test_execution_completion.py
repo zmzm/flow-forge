@@ -1,6 +1,9 @@
 """Execution reports attest completion for one runtime attempt only."""
 
+import hashlib
 import json
+from dataclasses import replace
+from pathlib import Path
 from unittest import mock
 
 from tests import _bootstrap as _bootstrap
@@ -8,7 +11,22 @@ from tests import _bootstrap as _bootstrap
 # isort: split
 
 import pipeline_runner as pr
+from flowforge_config import resolve_context
+from flowforge_execution import Execution, dispatch_runner_step, preflight
 from flowforge_opencode import RunControl
+from flowforge_runners import (
+    AttemptRef,
+    Capability,
+    RunnerEvent,
+    RunnerReport,
+    RunnerRequest,
+    RunnerResult,
+    SessionRef,
+    StepSnapshot,
+)
+from flowforge_storage import acquire_execution, atomic_json
+from flowforge_sync import sync
+from tests.support.projects import ProjectCase
 from tests.test_pipeline import PipelineIntegrationTestCase
 
 
@@ -29,6 +47,18 @@ def escaped_report(attempt_id, layers=1, **kwargs):
     for _ in range(layers):
         metadata = json.dumps(metadata)[1:-1]
     return prefix + metadata + " -->" + body
+
+
+def offline_codex_report():
+    return RunnerReport(
+        True,
+        (),
+        {
+            name: Capability("supported", "offline test fixture", None)
+            for name in ("model", "instructions", "config", "codex_home")
+        },
+        None,
+    )
 
 
 class ExecutionCompletionTests(PipelineIntegrationTestCase):
@@ -231,3 +261,526 @@ class ExecutionCompletionTests(PipelineIntegrationTestCase):
             self.assertTrue(pr.run_selected_task("t1").ok)
         self.assertEqual(self.task_row()["checkpoints"], checkpoints)
         self.assertEqual(output.read_text(), "# Historical Execution report without metadata\n")
+
+
+class RunnerPreflightTests(ProjectCase):
+    def setUp(self):
+        super().setUp()
+        home = mock.patch.object(Path, "home", return_value=self.base)
+        home.start()
+        self.addCleanup(home.stop)
+
+    def test_registered_legacy_checkpoint_keeps_historical_fingerprint(self):
+        from flowforge_agents import transformed, validate_agents
+
+        source = self.task()
+        sync(self.context)
+        task = pr.read_tasks_jsonl(self.context.tasks_file)[0]
+        step = pr.build_pipeline_steps(task=task, task_file=source, context=self.context)[0]
+        historical_fields = (
+            "id",
+            "label",
+            "agent",
+            "model",
+            "display_model",
+            "model_source",
+            "input_file",
+            "output_file",
+            "message",
+        )
+        signature = {key: str(step[key]) for key in historical_fields}
+        definition = validate_agents(self.context, [step["agent"]])[step["agent"]]
+        signature["definition"] = transformed(
+            self.context, Path(definition["path"]).read_text(encoding="utf-8")
+        )
+        legacy = hashlib.sha256(
+            (pr.file_hash(source) + json.dumps(signature, sort_keys=True)).encode()
+        ).hexdigest()
+        self.assertEqual(step["fingerprint"], legacy)
+
+    def test_production_opencode_records_durable_dispatch(self):
+        self.task()
+        sync(self.context)
+        task_id = pr.read_tasks_jsonl(self.context.tasks_file)[0]["id"]
+        lease = Execution.open(self.context)
+        assert lease is not None
+        with lease:
+            result = lease.run_task(task_id)
+        self.assertTrue(result.ok, result.message)
+        row = pr.read_tasks_jsonl(self.context.tasks_file)[0]
+        self.assertEqual(len(row["history"]), 1)
+        attempt = row["history"][0]
+        self.assertEqual(attempt["phase"], "terminal")
+        self.assertEqual(len(attempt["steps"]), 3)
+        self.assertTrue(all(step["process"]["identity"] for step in attempt["steps"]))
+
+    def test_codex_preflight_surfaces_native_verification_without_opencode(self):
+        codex = self.base / "codex-fixture"
+        codex.write_text("#!/bin/sh\nprintf 'codex-cli 0.174.0\\n'\n")
+        codex.chmod(0o755)
+        home = self.base / "codex-home"
+        home.mkdir()
+        self.register(
+            "codex-only", self.workspace, self.inbox, codex_bin=str(codex), codex_home=home
+        )
+        context = replace(
+            resolve_context("codex-only"), workflow="codex-only", opencode=str(self.base / "absent")
+        )
+        atomic_json(
+            self.root / "workflows" / "codex-only.json",
+            {
+                "steps": [
+                    {
+                        "id": "execution",
+                        "label": "Execution",
+                        "runner": "codex",
+                        "role": "implementer",
+                        "native_binding": "runtime",
+                    },
+                ]
+            },
+        )
+        self.task()
+        sync(context)
+        task_id = pr.read_tasks_jsonl(context.tasks_file)[0]["id"]
+        report = preflight(context, task_id, comprehensive=False)
+        self.assertFalse(report["ok"])
+        self.assertNotIn("OpenCode executable not found", report["issues"])
+        self.assertTrue(
+            any("Codex native verification required" in issue for issue in report["issues"]),
+            report["issues"],
+        )
+
+    def test_codex_only_pipeline_does_not_prepare_opencode(self):
+        codex = self.base / "codex-fixture"
+        codex.write_text("#!/bin/sh\nprintf 'codex-cli 0.174.0\\n'\n")
+        codex.chmod(0o755)
+        home = self.base / "codex-home"
+        home.mkdir()
+        self.register(
+            "codex-only-run",
+            self.workspace,
+            self.inbox,
+            codex_bin=str(codex),
+            codex_home=home,
+        )
+        context = replace(
+            resolve_context("codex-only-run"),
+            workflow="codex-only-run",
+            opencode=str(self.base / "absent"),
+        )
+        atomic_json(
+            self.root / "workflows" / "codex-only-run.json",
+            {
+                "steps": [
+                    {
+                        "id": "execution",
+                        "label": "Execution",
+                        "runner": "codex",
+                        "role": "implementer",
+                        "native_binding": "runtime",
+                    },
+                ]
+            },
+        )
+        self.task()
+        sync(context)
+        task_id = pr.read_tasks_jsonl(context.tasks_file)[0]["id"]
+
+        def fake_runner(name, **kwargs):
+            adapter = mock.Mock()
+            adapter.probe.return_value = offline_codex_report()
+            adapter.preflight.return_value = RunnerReport(True, (), {}, None)
+
+            def start(request, sink):
+                request.outputs[0].path.write_text(report(request.ref.attempt_id))
+                sink(
+                    RunnerEvent(
+                        request.ref,
+                        request.step_id,
+                        1,
+                        "2026-12-08T00:00:00+00:00",
+                        "process",
+                        {"pid": 123, "identity": "fixture:codex"},
+                    )
+                )
+                attempt = mock.Mock()
+                attempt.wait.return_value = RunnerResult("succeeded", None, 0, None, True, ())
+                return attempt
+
+            adapter.start.side_effect = start
+            return adapter
+
+        lease = Execution.open(context)
+        self.assertIsNotNone(lease)
+        with (
+            lease,
+            mock.patch.object(Path, "home", return_value=self.base),
+            mock.patch("flowforge_execution.get_runner", side_effect=fake_runner),
+            mock.patch("flowforge_runners.get_runner", side_effect=fake_runner),
+            mock.patch("flowforge_agents.prepare_opencode", side_effect=AssertionError("opencode")),
+        ):
+            result = lease.run_task(task_id)
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(pr.read_tasks_jsonl(context.tasks_file)[0]["status"], "done")
+
+    def test_opencode_only_needs_opencode(self):
+        self.task()
+        sync(self.context)
+        task_id = pr.read_tasks_jsonl(self.context.tasks_file)[0]["id"]
+        self.assertTrue(preflight(self.context, task_id, comprehensive=False)["ok"])
+        unavailable = replace(self.context, opencode=str(self.base / "absent"))
+        report = preflight(unavailable, task_id, comprehensive=False)
+        self.assertFalse(report["ok"])
+        self.assertIn("OpenCode executable not found", str(report["issues"]))
+
+    def test_explicit_run_steps_skip_unselected_runner_preflight(self):
+        steps = self.workflow("mixed")
+        steps.append(
+            {
+                "id": "future",
+                "label": "Future",
+                "runner": "codex",
+                "role": "planner",
+                "native_binding": "runtime",
+            }
+        )
+        atomic_json(self.root / "workflows" / "mixed.json", {"steps": steps})
+        context = replace(self.context, workflow="mixed")
+        self.task()
+        sync(context)
+        task_id = pr.read_tasks_jsonl(context.tasks_file)[0]["id"]
+        pr._persist_task_update(context.tasks_file, task_id, {"run_steps": ["s0"]})
+        report = preflight(context, task_id, comprehensive=False)
+        self.assertTrue(report["ok"], report["issues"])
+
+    def test_dispatch_merges_request_preflight_capability_evidence(self):
+        self.task()
+        sync(self.context)
+        task_id = pr.read_tasks_jsonl(self.context.tasks_file)[0]["id"]
+        request = RunnerRequest(
+            AttemptRef(
+                str(self.context.workspace),
+                str(self.context.tasks_file),
+                task_id,
+                "attempt-capability-evidence",
+                None,
+            ),
+            "s0",
+            self.context.workspace,
+            "message",
+            (),
+            (),
+            StepSnapshot(
+                "planner",
+                "codex",
+                "runtime",
+                None,
+                None,
+                None,
+                {},
+                "snapshot-digest",
+                frozenset({"model"}),
+            ),
+            (),
+            30,
+            None,
+        )
+        runner = mock.Mock()
+        runner.probe.return_value = RunnerReport(
+            True,
+            (),
+            {"model": Capability("unverified", "static probe only", None)},
+            None,
+        )
+        runner.preflight.return_value = RunnerReport(
+            True,
+            (),
+            {"model": Capability("supported", "request preflight evidence", None)},
+            None,
+        )
+        attempt = mock.Mock()
+        attempt.wait.return_value = RunnerResult("succeeded", None, 0, None, True, ())
+
+        def start(start_request, sink):
+            sink(
+                RunnerEvent(
+                    start_request.ref,
+                    start_request.step_id,
+                    1,
+                    "2026-12-08T00:00:00+00:00",
+                    "process",
+                    {"pid": 123, "identity": "fixture:codex"},
+                )
+            )
+            return attempt
+
+        runner.start.side_effect = start
+        lease = acquire_execution(self.context)
+        assert lease is not None
+        self.addCleanup(lease.close)
+        with mock.patch.object(Path, "home", return_value=self.base):
+            result = dispatch_runner_step(self.context, lease, request, runner, lambda _: None)
+
+        self.assertEqual(result.outcome, "succeeded")
+        runner.probe.assert_called_once_with(self.context)
+        runner.start.assert_called_once()
+
+    def test_cli_reset_reuses_its_execution_lease(self):
+        self.task()
+        sync(self.context)
+        task_id = pr.read_tasks_jsonl(self.context.tasks_file)[0]["id"]
+        pr._persist_task_update(self.context.tasks_file, task_id, {"status": "failed"})
+        self.invoke("reset", "--project", "one", "--task-id", task_id)
+        self.assertEqual(pr.read_tasks_jsonl(self.context.tasks_file)[0]["status"], "todo")
+
+    def test_runner_list_never_starts_model(self):
+        with mock.patch("subprocess.Popen", side_effect=AssertionError("process started")):
+            response = self.invoke("runner", "list", "--project", "one")
+        reports = response["runners"]
+        self.assertEqual([report["runner"] for report in reports], ["opencode", "codex"])
+        self.assertTrue(reports[0]["available"])
+        self.assertFalse(reports[1]["available"])
+        for name in ("model", "instructions", "config"):
+            self.assertEqual(reports[1]["capabilities"][name]["state"], "unverified")
+        self.assertEqual(reports[1]["capabilities"]["codex_home"]["state"], "unsupported")
+
+    def test_runner_report_does_not_leak_secrets(self):
+        self.register("unavailable", self.workspace, self.inbox)
+        path = self.root / "projects" / "unavailable.json"
+        data = json.loads(path.read_text())
+        data["opencode_bin"] = str(self.base / "PRIVATE_FIXTURE_SECRET")
+        atomic_json(path, data)
+        response = self.invoke("runner", "show", "opencode", "--project", "unavailable")
+        self.assertNotIn("PRIVATE_FIXTURE_SECRET", repr(response))
+        report = response["runner"]
+        self.assertEqual(report["schema_version"], 1)
+        self.assertFalse(report["available"])
+
+    def test_runner_report_accepts_explicit_cli_runtime(self):
+        with mock.patch("subprocess.Popen", side_effect=AssertionError("process started")):
+            response = self.invoke(
+                "runner",
+                "show",
+                "codex",
+                "--project",
+                "one",
+                "--codex-bin",
+                str(self.binary),
+                "--codex-home",
+                str(self.base),
+            )
+        runner = response["runner"]
+        self.assertTrue(runner["available"])
+        self.assertEqual(runner["capabilities"]["codex_home"]["state"], "supported")
+        for name in ("model", "instructions", "config"):
+            self.assertEqual(runner["capabilities"][name]["state"], "unverified")
+
+    def test_mixed_runner_pipeline_uses_artifacts(self):
+        steps = self.workflow("mixed")
+        steps.append(
+            {
+                "id": "second",
+                "label": "Second step",
+                "runner": "codex",
+                "role": "planner",
+                "native_binding": "runtime",
+            }
+        )
+        atomic_json(self.root / "workflows" / "mixed.json", {"steps": steps})
+        context = replace(
+            self.context, workflow="mixed", codex=str(self.binary), codex_home=self.base
+        )
+        self.task()
+        sync(context)
+        task_id = pr.read_tasks_jsonl(context.tasks_file)[0]["id"]
+        inputs = []
+        requests = []
+
+        def fake_runner(name, **kwargs):
+            adapter = mock.Mock()
+            adapter.probe.return_value = offline_codex_report()
+            adapter.preflight.return_value = RunnerReport(True, (), {}, None)
+
+            def start(request, sink):
+                requests.append(request)
+                inputs.append(request.inputs[0].path.read_text())
+                request.outputs[0].path.write_text(f"artifact from {name}")
+                event = RunnerEvent(
+                    request.ref,
+                    request.step_id,
+                    1,
+                    "2026-12-08T00:00:00+00:00",
+                    "process",
+                    {"pid": 123, "identity": f"fixture:{name}"},
+                )
+                sink(event)
+                session = SessionRef(name, request.ref.workspace, f"ses-{name}", None)
+                attempt = mock.Mock()
+                attempt.wait.return_value = RunnerResult("succeeded", None, 0, session, True, ())
+                return attempt
+
+            adapter.start.side_effect = start
+            return adapter
+
+        lease = Execution.open(context)
+        self.assertIsNotNone(lease)
+        with (
+            lease,
+            mock.patch.object(Path, "home", return_value=self.base),
+            mock.patch("flowforge_execution.get_runner", side_effect=fake_runner),
+            mock.patch("flowforge_runners.get_runner", side_effect=fake_runner),
+        ):
+            result = lease.run_task(task_id)
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(inputs, ["# A task", "artifact from opencode"])
+        self.assertEqual([request.snapshot.runner for request in requests], ["opencode", "codex"])
+        self.assertIsNone(requests[1].resume)
+        row = pr.read_tasks_jsonl(context.tasks_file)[0]
+        self.assertEqual(len(row["history"]), 1)
+        self.assertEqual(row["history"][0]["phase"], "terminal")
+
+    def test_output_required_after_adapter_success(self):
+        steps = self.workflow("missing-output")
+        steps.append(
+            {
+                "id": "second",
+                "label": "Second step",
+                "runner": "codex",
+                "role": "planner",
+                "native_binding": "runtime",
+            }
+        )
+        atomic_json(self.root / "workflows" / "missing-output.json", {"steps": steps})
+        context = replace(
+            self.context, workflow="missing-output", codex=str(self.binary), codex_home=self.base
+        )
+        self.task()
+        sync(context)
+        task_id = pr.read_tasks_jsonl(context.tasks_file)[0]["id"]
+        started = []
+
+        def fake_runner(name, **kwargs):
+            adapter = mock.Mock()
+            adapter.probe.return_value = offline_codex_report()
+            adapter.preflight.return_value = RunnerReport(True, (), {}, None)
+
+            def start(request, sink):
+                started.append(name)
+                sink(
+                    RunnerEvent(
+                        request.ref,
+                        request.step_id,
+                        1,
+                        "2026-12-08T00:00:00+00:00",
+                        "process",
+                        {"pid": 123, "identity": f"fixture:{name}"},
+                    )
+                )
+                attempt = mock.Mock()
+                attempt.wait.return_value = RunnerResult(
+                    "succeeded",
+                    None,
+                    0,
+                    SessionRef(name, request.ref.workspace, f"ses-{name}", None),
+                    True,
+                    (),
+                )
+                return attempt
+
+            adapter.start.side_effect = start
+            return adapter
+
+        lease = Execution.open(context)
+        self.assertIsNotNone(lease)
+        with (
+            lease,
+            mock.patch.object(Path, "home", return_value=self.base),
+            mock.patch("flowforge_execution.get_runner", side_effect=fake_runner),
+            mock.patch("flowforge_runners.get_runner", side_effect=fake_runner),
+        ):
+            result = lease.run_task(task_id)
+        self.assertFalse(result.ok)
+        self.assertIn("required output artifact", result.message)
+        self.assertEqual(started, ["opencode"])
+        row = pr.read_tasks_jsonl(context.tasks_file)[0]
+        self.assertNotIn("s0", row["checkpoints"])
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["history"][0]["phase"], "terminal")
+        self.assertEqual(row["history"][0]["outcome"], "failed")
+
+    def test_fingerprint_drift_invalidates_downstream(self):
+        workflow_path = self.root / "workflows" / "drift.json"
+        steps = self.workflow("drift")
+        steps.append(
+            {
+                "id": "second",
+                "label": "Second step",
+                "runner": "codex",
+                "role": "planner",
+                "native_binding": "runtime",
+            }
+        )
+        atomic_json(workflow_path, {"steps": steps})
+        context = replace(
+            self.context, workflow="drift", codex=str(self.binary), codex_home=self.base
+        )
+        self.task()
+        sync(context)
+        task_id = pr.read_tasks_jsonl(context.tasks_file)[0]["id"]
+        requests = []
+
+        def fake_runner(name, **kwargs):
+            adapter = mock.Mock()
+            adapter.probe.return_value = offline_codex_report()
+            adapter.preflight.return_value = RunnerReport(True, (), {}, None)
+
+            def start(request, sink):
+                requests.append(request)
+                if name == "opencode":
+                    request.outputs[0].path.write_text("artifact from opencode")
+                    changed = [dict(step) for step in steps]
+                    changed[-1]["role"] = "reviewer"
+                    atomic_json(workflow_path, {"steps": changed})
+                sink(
+                    RunnerEvent(
+                        request.ref,
+                        request.step_id,
+                        1,
+                        "2026-12-08T00:00:00+00:00",
+                        "process",
+                        {"pid": 123, "identity": f"fixture:{name}"},
+                    )
+                )
+                attempt = mock.Mock()
+                attempt.wait.return_value = RunnerResult(
+                    "succeeded",
+                    None,
+                    0,
+                    SessionRef(name, request.ref.workspace, f"ses-{name}", None),
+                    True,
+                    (),
+                )
+                return attempt
+
+            adapter.start.side_effect = start
+            return adapter
+
+        lease = Execution.open(context)
+        self.assertIsNotNone(lease)
+        with (
+            lease,
+            mock.patch.object(Path, "home", return_value=self.base),
+            mock.patch("flowforge_execution.get_runner", side_effect=fake_runner),
+            mock.patch("flowforge_runners.get_runner", side_effect=fake_runner),
+        ):
+            result = lease.run_task(task_id)
+        self.assertFalse(result.ok)
+        self.assertIn("snapshot changed", result.message)
+        self.assertEqual([request.snapshot.runner for request in requests], ["opencode"])
+        row = pr.read_tasks_jsonl(context.tasks_file)[0]
+        self.assertIn("s0", row["checkpoints"])
+        self.assertNotIn("second", row["checkpoints"])
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["history"][0]["phase"], "terminal")
+        self.assertEqual(row["history"][0]["outcome"], "failed")

@@ -21,6 +21,7 @@ PATH_KEYS = {
     "artifacts_dir",
     "agents_dir",
     "workflow_file",
+    "codex_home",
 }
 
 
@@ -66,9 +67,17 @@ def path_values(values: dict, base: Path) -> dict:
         if key in result and result[key] is None:
             result.pop(key)
         if result.get(key) is not None:
+            if key == "codex_home":
+                raw_home = Path(str(result[key])).expanduser()
+                if not raw_home.is_absolute():
+                    raise ValueError("codex_home must be an absolute path")
+                result[key] = raw_home.resolve()
+                continue
             result[key] = absolute(str(result[key]), base)
     if result.get("opencode_bin") and "/" in result["opencode_bin"]:
         result["opencode_bin"] = str(absolute(result["opencode_bin"], base))
+    if result.get("codex_bin") and "/" in result["codex_bin"]:
+        result["codex_bin"] = str(absolute(result["codex_bin"], base))
     return result
 
 
@@ -107,6 +116,10 @@ class RuntimeContext:
     notification_env: dict = field(default_factory=dict, repr=False)
     legacy: bool = False
     config_file: Path | None = None
+    codex: str = "codex"
+    codex_home: Path | None = None
+    codex_source: str = "default"
+    codex_home_source: str = "project"
 
     def workflow_path(self, task: dict | None = None) -> Path:
         selected = self.workflow_override or (task or {}).get("workflow")
@@ -154,6 +167,8 @@ class RuntimeContext:
             "stop_on_failure",
             "max_runtime",
             "opencode",
+            "codex",
+            "codex_home",
             "legacy",
             "config_file",
         )
@@ -203,11 +218,11 @@ def resolve_context(
         defaults.pop("workflow_file", None)
     if "tasks_file" in raw and "tasks_dir" not in raw:
         defaults.pop("tasks_dir", None)
-    values = {
-        **defaults,
-        **path_values(raw, path.parent),
-        **path_values({k: v for k, v in (overrides or {}).items() if v is not None}, Path.cwd()),
-    }
+    cli_values = path_values(
+        {k: v for k, v in (overrides or {}).items() if v is not None}, Path.cwd()
+    )
+    project_values = path_values(raw, path.parent)
+    values = {**defaults, **project_values, **cli_values}
     if not values.get("workspace"):
         raise ValueError("Project requires 'workspace'")
     directory = values.get("tasks_dir")
@@ -238,6 +253,11 @@ def resolve_context(
         or not values.get("opencode_bin", "opencode").strip()
     ):
         raise ValueError("opencode_bin must be a non-empty string")
+    if (
+        not isinstance(values.get("codex_bin", "codex"), str)
+        or not values.get("codex_bin", "codex").strip()
+    ):
+        raise ValueError("codex_bin must be a non-empty string")
     if max_tasks < 1 or max_runtime < 0:
         raise ValueError("max_tasks must be >= 1 and max_runtime >= 0")
     identifier(str(values.get("workflow", "default")))
@@ -246,6 +266,11 @@ def resolve_context(
         not isinstance(k, str) or not k or not isinstance(v, str) for k, v in agent_paths.items()
     ):
         raise ValueError("agent_paths must map non-empty literal references to replacement strings")
+    sources = {
+        **dict.fromkeys(defaults, "central_defaults"),
+        **dict.fromkeys(project_values, "project"),
+        **dict.fromkeys(cli_values, "cli"),
+    }
     return RuntimeContext(
         name,
         values["workspace"],
@@ -269,6 +294,10 @@ def resolve_context(
         stop_on_failure=values.get("stop_on_failure", True),
         max_runtime=max_runtime,
         opencode=values.get("opencode_bin", "opencode"),
+        codex=values.get("codex_bin", "codex"),
+        codex_home=values.get("codex_home"),
+        codex_source=sources.get("codex_bin", "default"),
+        codex_home_source=sources.get("codex_home", "unknown"),
         notification_env=notification_settings(root, values),
         config_file=path,
     )
