@@ -86,6 +86,8 @@ def _validate_registration(record: _RegistrationRecord) -> None:
 
 def _validate_bindings(bindings: Sequence[IdentityBinding]) -> None:
     uuid_bindings: dict[uuid.UUID, list[tuple[str, object, IdentityBinding]]] = {}
+    workspace_ids: dict[Path, uuid.UUID] = {}
+    queue_owners: dict[Path, IdentityBinding] = {}
 
     for binding in bindings:
         workspace = _canonical(binding.workspace)
@@ -112,6 +114,16 @@ def _validate_bindings(bindings: Sequence[IdentityBinding]) -> None:
                         "uuid_conflict", "UUID is bound to another canonical object"
                     )
             previous_entries.append((kind, locator, binding))
+
+        previous_workspace_id = workspace_ids.get(workspace)
+        if previous_workspace_id is not None and previous_workspace_id != binding.workspace_id:
+            raise IdentityConflict("binding_conflict", "workspace already has a different UUID")
+        workspace_ids[workspace] = binding.workspace_id
+
+        previous_owner = queue_owners.get(queue)
+        if previous_owner is not None and previous_owner != binding:
+            raise IdentityConflict("binding_conflict", "queue already has one owner")
+        queue_owners[queue] = binding
 
 
 def plan_binding(

@@ -197,6 +197,45 @@ class PoolIdentityTests(unittest.TestCase):
         self.apply_identity(first_context, owner)
         self.assertEqual(identity.plan_binding(first_context, [owner]), owner)
 
+    def test_preexisting_workspace_locator_conflicts(self):
+        first_context = self.register("one", self.workspace, self.base / "one.jsonl")
+        second_context = self.register("two", self.workspace, self.base / "two.jsonl")
+        owner = identity.plan_binding(first_context)
+        sibling = dataclasses.replace(
+            owner,
+            project_name="two",
+            project_id=uuid4(),
+            workspace_id=uuid4(),
+            queue_id=uuid4(),
+            queue=second_context.tasks_file,
+        )
+
+        self.apply_identity(first_context, owner)
+        self.assertEqual(identity.plan_binding(first_context, [owner]), owner)
+        self.apply_identity(second_context, sibling)
+        with self.assertRaises(identity.IdentityConflict) as raised:
+            identity.plan_binding(second_context)
+        self.assertEqual(raised.exception.reason, "binding_conflict")
+
+    def test_preexisting_queue_locator_conflicts(self):
+        queue = self.base / "shared.jsonl"
+        first_context = self.register("one", self.workspace, queue)
+        second_context = self.register("two", self.workspace, queue)
+        owner = identity.plan_binding(first_context)
+        sibling = dataclasses.replace(
+            owner,
+            project_name="two",
+            project_id=uuid4(),
+            queue_id=uuid4(),
+            queue=queue,
+        )
+
+        self.apply_identity(first_context, owner)
+        self.apply_identity(second_context, sibling)
+        with self.assertRaises(identity.IdentityConflict) as raised:
+            identity.plan_binding(second_context)
+        self.assertEqual(raised.exception.reason, "binding_conflict")
+
     def test_constructor_and_schema_validation_fail_closed(self):
         project_id = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
         with self.assertRaises(ValueError):
