@@ -4,11 +4,22 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import flowforge_config as config
 from flowforge_pool_models import IdentityBinding
+
+
+@dataclass(frozen=True)
+class _RegistrationRecord:
+    registration: str
+    context: config.RuntimeContext
+    binding: IdentityBinding | None
+
+
+_UUIDBinding = tuple[uuid.UUID, str, object, IdentityBinding]
 
 
 class IdentityConflict(Exception):
@@ -36,7 +47,8 @@ def read_identity(context: config.RuntimeContext) -> IdentityBinding | None:
         raise IdentityConflict("invalid_identity", str(error)) from error
 
 
-def _registered_bindings(context: config.RuntimeContext) -> Iterator[IdentityBinding]:
+def _registered_records(context: config.RuntimeContext) -> list[_RegistrationRecord]:
+    records = []
     for project in config.list_projects(context.config_dir):
         name = project["id"]
         try:
@@ -44,8 +56,8 @@ def _registered_bindings(context: config.RuntimeContext) -> Iterator[IdentityBin
         except (OSError, ValueError) as error:
             raise IdentityConflict("invalid_registration", str(error)) from error
         binding = read_identity(other)
-        if binding is not None:
-            yield binding
+        records.append(_RegistrationRecord(name, other, binding))
+    return records
 
 
 def _canonical(path: Path) -> Path:
@@ -60,54 +72,71 @@ def _fresh_uuid(reserved: set[uuid.UUID]) -> uuid.UUID:
             return candidate
 
 
+def _validate_registration(record: _RegistrationRecord) -> None:
+    binding = record.binding
+    if binding is None:
+        return
+    if binding.project_name != record.registration:
+        raise IdentityConflict("binding_conflict", "identity belongs to another registration")
+    if _canonical(binding.workspace) != _canonical(record.context.workspace):
+        raise IdentityConflict("binding_conflict", "identity workspace locator is stale")
+    if _canonical(binding.queue) != _canonical(record.context.tasks_file):
+        raise IdentityConflict("binding_conflict", "identity queue locator is stale")
+
+
 def _validate_bindings(bindings: Sequence[IdentityBinding]) -> None:
-    projects: dict[uuid.UUID, IdentityBinding] = {}
-    workspace_ids: dict[Path, uuid.UUID] = {}
-    workspace_locators: dict[uuid.UUID, Path] = {}
-    queue_ids: dict[uuid.UUID, Path] = {}
-    queue_owners: dict[Path, IdentityBinding] = {}
+    uuid_bindings: dict[uuid.UUID, list[tuple[str, object, IdentityBinding]]] = {}
 
     for binding in bindings:
         workspace = _canonical(binding.workspace)
         queue = _canonical(binding.queue)
-        previous_project = projects.get(binding.project_id)
-        if previous_project is not None and previous_project != binding:
-            raise IdentityConflict("uuid_conflict", "project_id is already bound to another object")
-        projects[binding.project_id] = binding
-
-        previous_workspace_id = workspace_ids.get(workspace)
-        if previous_workspace_id is not None and previous_workspace_id != binding.workspace_id:
-            raise IdentityConflict("binding_conflict", "workspace already has a different UUID")
-        workspace_ids[workspace] = binding.workspace_id
-
-        previous_workspace = workspace_locators.get(binding.workspace_id)
-        if previous_workspace is not None and previous_workspace != workspace:
-            raise IdentityConflict(
-                "uuid_conflict", "workspace_id is already bound to another object"
-            )
-        workspace_locators[binding.workspace_id] = workspace
-
-        previous_queue = queue_ids.get(binding.queue_id)
-        if previous_queue is not None and previous_queue != queue:
-            raise IdentityConflict("uuid_conflict", "queue_id is already bound to another object")
-        queue_ids[binding.queue_id] = queue
-
-        previous_owner = queue_owners.get(queue)
-        if previous_owner is not None and previous_owner != binding:
-            raise IdentityConflict("binding_conflict", "queue already has one owner")
-        queue_owners[queue] = binding
+        entries: list[_UUIDBinding] = [
+            (binding.project_id, "project", binding, binding),
+            (binding.workspace_id, "workspace", workspace, binding),
+            (binding.queue_id, "queue", queue, binding),
+        ]
+        for identifier, kind, locator, _binding_owner in entries:
+            previous_entries = uuid_bindings.setdefault(identifier, [])
+            for previous_kind, previous_locator, previous_binding in previous_entries:
+                if previous_kind != kind:
+                    raise IdentityConflict(
+                        "uuid_conflict", "UUID is bound to different object kinds"
+                    )
+                if kind == "workspace":
+                    if previous_locator != locator:
+                        raise IdentityConflict(
+                            "uuid_conflict", "workspace UUID is bound to another locator"
+                        )
+                elif previous_binding != binding:
+                    raise IdentityConflict(
+                        "uuid_conflict", "UUID is bound to another canonical object"
+                    )
+            previous_entries.append((kind, locator, binding))
 
 
 def plan_binding(
     context: config.RuntimeContext, bindings: Sequence[IdentityBinding] = ()
 ) -> IdentityBinding:
     """Return an existing binding or an unsaved in-memory binding for this project."""
-    existing = read_identity(context)
-    candidates = [binding for binding in _registered_bindings(context)]
+    records = _registered_records(context)
+    for record in records:
+        _validate_registration(record)
+    current_record = next(
+        (record for record in records if record.context.config_file == context.config_file),
+        None,
+    )
+    if current_record is None:
+        raise IdentityConflict("unregistered_project", "context is not a registered project")
+    if current_record.registration != context.project_id:
+        raise IdentityConflict(
+            "binding_conflict", "context project name does not match registration"
+        )
+
+    candidates = [record.binding for record in records if record.binding is not None]
     candidates.extend(bindings)
     _validate_bindings(candidates)
-    if existing is not None:
-        return existing
+    if current_record.binding is not None:
+        return current_record.binding
 
     workspace = _canonical(context.workspace)
     queue = _canonical(context.tasks_file)

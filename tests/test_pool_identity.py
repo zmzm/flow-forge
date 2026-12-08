@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from uuid import UUID, uuid4
 
 from tests import _bootstrap as _bootstrap
 
@@ -55,6 +56,13 @@ class PoolIdentityTests(unittest.TestCase):
             encoding="utf-8",
         )
         return config.resolve_context(name, root=self.root)
+
+    def apply_identity(
+        self, context: config.RuntimeContext, binding: models.IdentityBinding
+    ) -> None:
+        path = context.artifacts_dir / "platform" / "v1" / "identity.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(binding.to_json(), ensure_ascii=False), encoding="utf-8")
 
     def test_same_local_id_across_projects_distinct(self):
         first_context = self.register("one", self.workspace, self.base / "one.jsonl")
@@ -145,6 +153,104 @@ class PoolIdentityTests(unittest.TestCase):
             identity.plan_binding(second_context, [owner, copied])
         self.assertEqual(raised.exception.reason, "uuid_conflict")
         self.assertFalse(self.state.exists())
+
+    def test_identical_copied_identity_and_stale_locator_fail_closed(self):
+        first_context = self.register("one", self.workspace, self.base / "one.jsonl")
+        second_context = self.register(
+            "two", self.base / "other-workspace", self.base / "two.jsonl"
+        )
+        owner = identity.plan_binding(first_context)
+        self.apply_identity(first_context, owner)
+        self.apply_identity(second_context, owner)
+
+        with self.assertRaises(identity.IdentityConflict) as raised:
+            identity.plan_binding(second_context)
+        self.assertEqual(raised.exception.reason, "binding_conflict")
+
+        stale = dataclasses.replace(owner, queue=self.base / "old.jsonl")
+        self.apply_identity(first_context, stale)
+        with self.assertRaises(identity.IdentityConflict) as raised:
+            identity.plan_binding(first_context)
+        self.assertEqual(raised.exception.reason, "binding_conflict")
+        self.assertEqual(identity.read_identity(first_context), stale)
+        self.assertEqual(identity.read_identity(first_context).queue, self.base / "old.jsonl")
+
+    def test_single_uuid_namespace_and_same_project_reservation(self):
+        first_context = self.register("one", self.workspace, self.base / "one.jsonl")
+        second_context = self.register(
+            "two", self.base / "other-workspace", self.base / "two.jsonl"
+        )
+        owner = identity.plan_binding(first_context)
+        collision = dataclasses.replace(
+            owner,
+            project_name="two",
+            project_id=uuid4(),
+            workspace_id=uuid4(),
+            queue_id=owner.project_id,
+            workspace=second_context.workspace,
+            queue=second_context.tasks_file,
+        )
+        with self.assertRaises(identity.IdentityConflict) as raised:
+            identity.plan_binding(second_context, [owner, collision])
+        self.assertEqual(raised.exception.reason, "uuid_conflict")
+
+        self.apply_identity(first_context, owner)
+        self.assertEqual(identity.plan_binding(first_context, [owner]), owner)
+
+    def test_constructor_and_schema_validation_fail_closed(self):
+        project_id = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        with self.assertRaises(ValueError):
+            models.TaskRef("not-a-uuid", project_id, project_id, "f2-d8")
+        with self.assertRaises(ValueError):
+            models.RunRef("not-a-task", project_id)
+        with self.assertRaises(ValueError):
+            models.IdentityBinding(
+                "one",
+                "not-a-uuid",
+                project_id,
+                project_id,
+                self.workspace,
+                self.base / "one.jsonl",
+            )
+        with self.assertRaises(ValueError):
+            models.DependencySelector.exact(0, "a" * 64)
+        with self.assertRaises(ValueError):
+            models.DependencySelector.exact(1, "BAD")
+
+        context = self.register("one", self.workspace, self.base / "one.jsonl")
+        binding = identity.plan_binding(context)
+        raw = binding.to_json()
+        raw["schema_version"] = True
+        with self.assertRaises(ValueError):
+            models.IdentityBinding.from_json(raw)
+        with self.assertRaises(ValueError):
+            dataclasses.replace(binding, schema_version=True)
+
+        path = self.root / "projects" / "display.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "id": "other",
+                    "workspace": str(self.workspace),
+                    "tasks_file": str(self.base / "display.jsonl"),
+                    "artifacts_dir": str(self.state / "display" / "artifacts"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        display_context = config.resolve_context("display", root=self.root)
+        with self.assertRaises(identity.IdentityConflict) as raised:
+            identity.plan_binding(display_context)
+        self.assertEqual(raised.exception.reason, "binding_conflict")
+
+        malformed_context = self.register("two", self.workspace, self.base / "two.jsonl")
+        path = malformed_context.artifacts_dir / "platform" / "v1" / "identity.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{", encoding="utf-8")
+        with self.assertRaises(identity.IdentityConflict) as raised:
+            identity.read_identity(malformed_context)
+        self.assertEqual(raised.exception.reason, "invalid_identity")
 
 
 if __name__ == "__main__":

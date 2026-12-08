@@ -52,6 +52,12 @@ def _uuid(value: object, label: str) -> UUID:
     return parsed
 
 
+def _uuid_instance(value: object, label: str) -> UUID:
+    if not isinstance(value, UUID):
+        raise ValueError(f"{label} must be a UUID instance")
+    return value
+
+
 def _positive_revision(value: object, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"{label} must be an integer >= 1")
@@ -81,6 +87,9 @@ class TaskRef:
     local_id: str
 
     def __post_init__(self) -> None:
+        _uuid_instance(self.project_id, "TaskRef.project_id")
+        _uuid_instance(self.workspace_id, "TaskRef.workspace_id")
+        _uuid_instance(self.queue_id, "TaskRef.queue_id")
         if not isinstance(self.local_id, str) or not self.local_id:
             raise ValueError("local_id must be a non-empty string")
 
@@ -109,6 +118,11 @@ class RunRef:
     task: TaskRef
     run_id: UUID
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.task, TaskRef):
+            raise ValueError("RunRef.task must be a TaskRef")
+        _uuid_instance(self.run_id, "RunRef.run_id")
+
     @classmethod
     def from_json(cls, value: object) -> RunRef:
         raw = _object(value, "RunRef")
@@ -131,6 +145,8 @@ class DependencySelector:
         if self.mode == "exact":
             if self.task_revision is None or self.criteria_digest is None:
                 raise ValueError("exact selector requires task_revision and criteria_digest")
+            _positive_revision(self.task_revision, "DependencySelector.task_revision")
+            _digest(self.criteria_digest, "DependencySelector.criteria_digest")
         elif self.task_revision is not None or self.criteria_digest is not None:
             raise ValueError("latest_accepted selector cannot contain revision or digest")
 
@@ -171,6 +187,12 @@ class Dependency:
     target: TaskRef
     selector: DependencySelector
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.target, TaskRef):
+            raise ValueError("Dependency.target must be a TaskRef")
+        if not isinstance(self.selector, DependencySelector):
+            raise ValueError("Dependency.selector must be a DependencySelector")
+
     @classmethod
     def from_json(cls, value: object) -> Dependency:
         raw = _object(value, "Dependency")
@@ -194,8 +216,15 @@ class IdentityBinding:
     def __post_init__(self) -> None:
         if not isinstance(self.project_name, str) or not self.project_name:
             raise ValueError("project_name must be a non-empty string")
+        if isinstance(self.schema_version, bool) or not isinstance(self.schema_version, int):
+            raise ValueError("schema_version must be an integer")
         if self.schema_version != 1:
             raise ValueError("unsupported identity schema_version")
+        _uuid_instance(self.project_id, "IdentityBinding.project_id")
+        _uuid_instance(self.workspace_id, "IdentityBinding.workspace_id")
+        _uuid_instance(self.queue_id, "IdentityBinding.queue_id")
+        if not isinstance(self.workspace, Path) or not isinstance(self.queue, Path):
+            raise ValueError("identity locators must be Path instances")
         if not self.workspace.is_absolute() or not self.queue.is_absolute():
             raise ValueError("identity locators must be absolute")
 
@@ -206,7 +235,7 @@ class IdentityBinding:
     def from_json(cls, value: object) -> IdentityBinding:
         raw = _object(value, "IdentityBinding")
         _exact_keys(raw, IDENTITY_KEYS, "IdentityBinding")
-        if raw["schema_version"] != 1:
+        if isinstance(raw["schema_version"], bool) or raw["schema_version"] != 1:
             raise ValueError("unsupported identity schema_version")
         return cls(
             _string(raw["project_name"], "IdentityBinding.project_name"),
