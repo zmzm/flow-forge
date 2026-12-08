@@ -21,6 +21,7 @@ from tests import _bootstrap as _bootstrap
 
 import flowforge_agents as agents
 import flowforge_config as config
+import flowforge_pool_identity as identity
 import flowforge_storage as storage
 import flowforge_sync as discovery
 import headless_runner as hr
@@ -400,6 +401,82 @@ class DiscoveryTests(ProjectCase):
         self.assertEqual(len(pr.read_tasks_jsonl(self.context.tasks_file)), 1)
         with self.assertRaises((ValueError, FileNotFoundError)):
             pr.run_selected_task(row["id"], context=self.context)
+
+    def test_sync_preserves_policy_and_invalidates_changed_source(self):
+        import flowforge_pool_migration as migration
+        import flowforge_pool_models as models
+
+        source = self.task()
+        discovery.sync(self.context)
+        migration.apply_import(self.context, actor="tester")
+        binding = identity.read_identity(self.context)
+        local_id = str(pr.read_tasks_jsonl(self.context.tasks_file)[0]["id"])
+        task = binding.task_ref(local_id)
+        patch = migration.TaskPolicyPatch(profile=migration.TaskProfile("review", 1))
+        policy = migration.update_task_policy(
+            self.context,
+            task,
+            expected_revision=1,
+            patch=patch,
+            actor="editor",
+            reason="select profile",
+        )
+        self.assertEqual(policy.profile, migration.TaskProfile("review", 1))
+        storage.update_task(
+            self.context.tasks_file,
+            local_id,
+            {
+                "status": "done",
+                "outputs": {"execution": "native-output"},
+                "checkpoints": {"execution": {"revision": 7}},
+                "history": [{"runner_schema_version": 1, "ref": {"attempt_id": "attempt-1"}}],
+            },
+        )
+
+        source.write_text("# changed")
+        changed = discovery.sync(self.context)
+        row = pr.read_tasks_jsonl(self.context.tasks_file)[0]
+        current_policy = migration.read_task_policy(self.context, row)
+        self.assertEqual(changed["changed"], [local_id])
+        self.assertEqual(current_policy.revision, 3)
+        self.assertEqual(current_policy.profile, migration.TaskProfile("review", 1))
+        self.assertEqual(current_policy.source_hash, row["observed_source_hash"])
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(row["outputs"], {"execution": "native-output"})
+        self.assertEqual(row["checkpoints"], {"execution": {"revision": 7}})
+        self.assertEqual(row["history"][0]["ref"]["attempt_id"], "attempt-1")
+
+        discovery.sync(self.context)
+        unchanged_row = pr.read_tasks_jsonl(self.context.tasks_file)[0]
+        self.assertEqual(migration.read_task_policy(self.context, unchanged_row).revision, 3)
+        source.unlink()
+        discovery.sync(self.context)
+        missing_row = pr.read_tasks_jsonl(self.context.tasks_file)[0]
+        self.assertTrue(missing_row["source_missing"])
+        self.assertEqual(models.TaskRef.from_json(missing_row["platform_task_ref"]), task)
+        self.assertEqual(migration.read_task_policy(self.context, missing_row).revision, 3)
+
+        source.write_text("# changed")
+        restored = discovery.sync(self.context)
+        self.assertEqual(restored["restored"], [local_id])
+        self.assertEqual(
+            migration.read_task_policy(
+                self.context, pr.read_tasks_jsonl(self.context.tasks_file)[0]
+            ).revision,
+            3,
+        )
+
+        self.task("b")
+        discovery.sync(self.context)
+        new_row = next(
+            row for row in pr.read_tasks_jsonl(self.context.tasks_file) if row["source_key"] == "b"
+        )
+        new_policy = migration.read_task_policy(self.context, new_row)
+        self.assertEqual(
+            models.TaskRef.from_json(new_row["platform_task_ref"]).local_id, new_row["id"]
+        )
+        self.assertEqual(new_policy.revision, 1)
+        self.assertEqual(new_policy.dependencies, ())
 
     def test_dry_run_preflight_and_status_create_no_state(self):
         self.task()

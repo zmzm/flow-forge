@@ -17,6 +17,10 @@ if TYPE_CHECKING:
 
 
 def atomic_text(path: Path, text: str) -> None:
+    _atomic_text_unchecked(path, text)
+
+
+def _atomic_text_unchecked(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
@@ -39,6 +43,85 @@ def atomic_text(path: Path, text: str) -> None:
 
 def atomic_json(path: Path, value: object) -> None:
     atomic_text(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+
+class QueueFenceError(ValueError):
+    def __init__(self, reason: str, message: str | None = None):
+        self.reason = reason
+        super().__init__(message or reason)
+
+
+def _fence_path(path: Path) -> Path:
+    queue = path.resolve()
+    return queue.with_name(queue.name + ".flowforge-import-fence")
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def require_queue_writable(queue_path: Path) -> None:
+    """Reject ordinary queue writes while an import has published durable intent."""
+    queue = queue_path.resolve()
+    fence = _fence_path(queue)
+    if not fence.exists():
+        return
+    if not fence.is_file():
+        raise QueueFenceError("invalid_fence", f"Import fence is not a file: {fence}")
+    try:
+        raw = json.loads(fence.read_text(encoding="utf-8"))
+        if (
+            not isinstance(raw, dict)
+            or set(raw) != {"schema_version", "manifest_locator"}
+            or raw["schema_version"] != 1
+            or not isinstance(raw["manifest_locator"], str)
+        ):
+            raise ValueError("invalid fence fields")
+        manifest_path = Path(raw["manifest_locator"])
+        if not manifest_path.is_absolute() or manifest_path != manifest_path.resolve():
+            raise ValueError("invalid manifest locator")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
+            raise ValueError("unsupported manifest")
+        queue_record = manifest.get("queue")
+        if not isinstance(queue_record, dict):
+            raise ValueError("invalid queue record")
+        if Path(str(manifest.get("queue_locator", ""))).resolve() != queue:
+            raise ValueError("wrong queue locator")
+        backup = Path(str(queue_record.get("backup_locator", "")))
+        if not backup.is_file():
+            raise ValueError("missing backup")
+        if _sha256(backup) != queue_record.get("original_hash"):
+            raise ValueError("backup hash mismatch")
+        manifest_id = manifest.get("id")
+        for action in ("commit", "rollback"):
+            marker = (
+                manifest_path.parent / f"{manifest_id}.{action}.json"
+                if isinstance(manifest_id, str)
+                else None
+            )
+            if marker is not None and marker.exists():
+                marker_raw = json.loads(marker.read_text(encoding="utf-8"))
+                if (
+                    not isinstance(marker_raw, dict)
+                    or marker_raw.get("schema_version") != 1
+                    or marker_raw.get("manifest_id") != manifest_id
+                    or marker_raw.get("action") != action
+                ):
+                    raise ValueError(f"invalid {action} marker")
+        current_hash = _sha256(queue)
+        if current_hash not in {
+            queue_record.get("original_hash"),
+            queue_record.get("target_hash"),
+        }:
+            raise ValueError("queue hash mismatch")
+    except QueueFenceError:
+        raise
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+        reason = "unsupported_schema" if "unsupported manifest" in str(error) else "invalid_fence"
+        raise QueueFenceError(reason, f"import fence blocks queue writes: {error}") from error
+
+    raise QueueFenceError("import_fence", f"Queue has an active import fence: {fence}")
 
 
 @contextmanager
@@ -140,6 +223,7 @@ def update_task(
     path: Path, task_id: str, updates: dict[str, Any], remove: Iterable[str] = ()
 ) -> None:
     with file_transaction(path):
+        require_queue_writable(path)
         tasks = read_tasks_jsonl(path)
         index = find_task_index(tasks, task_id)
         if index is None:
@@ -155,6 +239,7 @@ def update_task(
 
 def append_history(path: Path, task_id: str, attempt: dict) -> None:
     with file_transaction(path):
+        require_queue_writable(path)
         tasks = read_tasks_jsonl(path)
         index = find_task_index(tasks, task_id)
         if index is not None:
@@ -172,6 +257,7 @@ def upsert_runner_history(
     ):
         raise ValueError("Invalid runner history identity")
     with file_transaction(path):
+        require_queue_writable(path)
         tasks = read_tasks_jsonl(path)
         index = find_task_index(tasks, task_id)
         if index is None:
@@ -216,13 +302,24 @@ def read_tasks_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def write_tasks_jsonl(path: Path, tasks: list[dict[str, Any]]) -> None:
+    require_queue_writable(path)
+    _write_tasks_jsonl_unchecked(path, tasks)
+
+
+def _write_tasks_jsonl_unchecked(path: Path, tasks: list[dict[str, Any]]) -> None:
     data = "\n".join(json.dumps(t, ensure_ascii=False) for t in tasks) + "\n"
-    atomic_text(path, data)
+    _atomic_text_unchecked(path, data)
+
+
+def _write_queue_bytes_unchecked(path: Path, data: bytes) -> None:
+    canonical = path.resolve()
+    _atomic_text_unchecked(canonical, data.decode("utf-8"))
 
 
 def _persist_task_update(path: Path, task_id: str, updates: dict[str, Any]) -> None:
     """Merge a task's field updates into a freshly read tasks.jsonl (atomic)."""
     with file_transaction(path):
+        require_queue_writable(path)
         tasks = read_tasks_jsonl(path)
         pos = find_task_index(tasks, task_id)
         if pos is None:
@@ -244,6 +341,7 @@ def recover_stale_running_tasks(
     if not path.exists():
         return []
     with file_transaction(path):
+        require_queue_writable(path)
         tasks = read_tasks_jsonl(path)
         recovered = []
         for task in tasks:

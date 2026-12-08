@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -127,7 +127,9 @@ def _validate_bindings(bindings: Sequence[IdentityBinding]) -> None:
 
 
 def plan_binding(
-    context: config.RuntimeContext, bindings: Sequence[IdentityBinding] = ()
+    context: config.RuntimeContext,
+    bindings: Sequence[IdentityBinding] = (),
+    reserved_uuids: Iterable[uuid.UUID] = (),
 ) -> IdentityBinding:
     """Return an existing binding or an unsaved in-memory binding for this project."""
     records = _registered_records(context)
@@ -178,6 +180,7 @@ def plan_binding(
             binding.queue_id,
         )
     }
+    reserved.update(reserved_uuids)
     if workspace_id is None:
         workspace_id = _fresh_uuid(reserved)
     else:
