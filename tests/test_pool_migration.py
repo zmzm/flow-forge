@@ -20,6 +20,8 @@ import flowforge_pool_models as models
 import flowforge_runner_config as runner_config
 import flowforge_storage as storage
 import flowforge_sync as discovery
+import pipeline_runner as pr
+from flowforge_execution import Execution
 from tests.support.projects import ProjectCase
 
 
@@ -388,6 +390,10 @@ class ImportTests(PoolMigrationCase):
         self.history_row()
         original = self.queue_bytes()
         task_id = self.rows()[0]["id"]
+        artifact_dir = self.context.artifacts_dir / discovery.source_id("a")
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        artifact_marker = artifact_dir / "artifact.txt"
+        artifact_marker.write_text("preserve", encoding="utf-8")
         with mock.patch.object(
             migration,
             "_publish_fence",
@@ -419,6 +425,48 @@ class ImportTests(PoolMigrationCase):
                 with self.assertRaises(storage.QueueFenceError):
                     writer()
                 self.assertEqual(self.queue_bytes(), original)
+        self.assertTrue(artifact_dir.is_dir())
+        self.assertEqual(artifact_marker.read_text(encoding="utf-8"), "preserve")
+
+    def test_cli_automatic_preflight_skips_dependency_first_todo(self):
+        self.task("dep")
+        self.task("next")
+        discovery.sync(self.context)
+        migration_module().apply_import(self.context, actor="tester")
+        rows = self.rows()
+        dep = next(row for row in rows if row["source_key"] == "dep")
+        next_row = next(row for row in rows if row["source_key"] == "next")
+        target = models.TaskRef.from_json(next_row["platform_task_ref"])
+        policy = dep["platform_policy"]["pool"]
+        policy["dependencies"] = [
+            models.Dependency(
+                target,
+                models.DependencySelector.exact(1, "0" * 64),
+            ).to_json()
+        ]
+        storage.write_tasks_jsonl(self.context.tasks_file, rows)
+
+        seen = []
+
+        def run_task(task_id, callback=None, **kwargs):
+            seen.append(task_id)
+            current = self.rows()
+            for row in current:
+                if row["id"] == task_id:
+                    row["status"] = "done"
+            storage.write_tasks_jsonl(self.context.tasks_file, current)
+            return pr.RunResult(True, task_id, None, None, "ok")
+
+        with mock.patch.object(Execution, "run_task", side_effect=run_task):
+            result = self.invoke("run", "--project", "one", "--max-tasks", "5")
+
+        self.assertEqual(seen, [next_row["id"]])
+        self.assertEqual(result["reason"], "pool_dependencies")
+        self.assertEqual(result["completed"], 1)
+        self.assertEqual(
+            next(row["status"] for row in self.rows() if row["id"] == dep["id"]),
+            "todo",
+        )
 
     def test_imported_override_without_dependencies_resolves_configured_runner(self):
         migration = migration_module()

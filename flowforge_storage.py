@@ -179,15 +179,21 @@ def validate_queue_rows_for_write(tasks: Iterable[Mapping[str, Any]]) -> None:
         _validate_platform_row(task)
 
 
-def require_legacy_admission(queue_path: Path, task: Mapping[str, Any]) -> None:
-    """Reject pool rows that legacy CLI/TUI/API admission cannot authorize."""
-    require_queue_writable(queue_path)
-    _validate_platform_row(task)
+def _pool_dependencies(task: Mapping[str, Any]) -> tuple[Any, ...]:
     from flowforge_pool_migration import TaskPolicy
     from flowforge_runner_config import decode_task_platform_policy
 
     pool = decode_task_platform_policy(task).pool
-    if pool is not None and TaskPolicy.from_json(pool).dependencies:
+    if pool is None:
+        return ()
+    return TaskPolicy.from_json(pool).dependencies
+
+
+def require_legacy_admission(queue_path: Path, task: Mapping[str, Any]) -> None:
+    """Reject pool rows that legacy CLI/TUI/API admission cannot authorize."""
+    require_queue_writable(queue_path)
+    _validate_platform_row(task)
+    if _pool_dependencies(task):
         raise QueuePolicyError(
             "pool_dependencies",
             "Task has unresolved platform dependencies; use platform admission",
@@ -349,6 +355,10 @@ def upsert_runner_history(
             raise ValueError("Duplicate runner attempt identity")
         if matches:
             old = history[matches[0]]
+            if "platform_run_id" in record and record.get("platform_run_id") != old.get(
+                "platform_run_id"
+            ):
+                raise ValueError("platform_run_id is immutable")
             merged = {**old, **record}
             if old.get("phase") == "terminal" and merged != old:
                 raise ValueError("Terminal runner history is immutable")
@@ -421,7 +431,11 @@ def recover_stale_running_tasks(
         validate_queue_rows_for_write(tasks)
         recovered = []
         for task in tasks:
-            if task.get("status") == "running" and task.get("id") not in excluded_task_ids:
+            if (
+                task.get("status") == "running"
+                and task.get("id") not in excluded_task_ids
+                and not _pool_dependencies(task)
+            ):
                 task["status"] = "failed"
                 recovered.append(str(task.get("id") or "-"))
         if recovered:

@@ -5,17 +5,19 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
+from uuid import uuid4
 
 from tests import _bootstrap as _bootstrap
 
 # isort: split
 
 import flowforge_attempts as attempts
+import flowforge_storage as storage
 import pipeline_runner as pr
 from flowforge_config import resolve_context
 from flowforge_execution import Execution, dispatch_runner_step, preflight
 from flowforge_opencode import RunControl
-from flowforge_pool_models import TaskRef
+from flowforge_pool_models import Dependency, DependencySelector, TaskRef
 from flowforge_runners import (
     ArtifactRef,
     AttemptRef,
@@ -436,6 +438,74 @@ class RunnerPreflightTests(ProjectCase):
         report = preflight(unavailable, task_id, comprehensive=False)
         self.assertFalse(report["ok"])
         self.assertIn("OpenCode executable not found", str(report["issues"]))
+
+    def _dependency_row(self):
+        self.task()
+        sync(self.context)
+        from flowforge_pool_migration import apply_import
+
+        apply_import(self.context, actor="test")
+        rows = pr.read_tasks_jsonl(self.context.tasks_file)
+        row = rows[0]
+        target = TaskRef(uuid4(), uuid4(), uuid4(), "upstream")
+        policy = row["platform_policy"]["pool"]
+        policy["dependencies"] = [
+            Dependency(target, DependencySelector.exact(1, "0" * 64)).to_json()
+        ]
+        storage.write_tasks_jsonl(self.context.tasks_file, rows)
+        return row
+
+    def test_direct_dispatch_rechecks_dependency_row_before_adapter_preflight(self):
+        row = self._dependency_row()
+        request = RunnerRequest(
+            AttemptRef(
+                str(self.context.workspace),
+                str(self.context.tasks_file),
+                row["id"],
+                "attempt-direct-guard",
+                None,
+            ),
+            "s0",
+            self.context.workspace,
+            "run",
+            (),
+            (),
+            StepSnapshot(
+                "planner",
+                "codex",
+                "runtime",
+                None,
+                None,
+                None,
+                {},
+                "snapshot-digest",
+                frozenset(),
+            ),
+            (),
+            30,
+            None,
+        )
+        runner = mock.Mock()
+        runner.preflight.side_effect = AssertionError("adapter preflight must not run")
+        lease = acquire_execution(self.context)
+        assert lease is not None
+        self.addCleanup(lease.close)
+        with self.assertRaisesRegex(ValueError, "unresolved platform dependencies"):
+            dispatch_runner_step(self.context, lease, request, runner, lambda _: None)
+        runner.preflight.assert_not_called()
+        runner.start.assert_not_called()
+
+    def test_recovery_preserves_stale_dependency_row_under_lease(self):
+        row = self._dependency_row()
+        storage.update_task(self.context.tasks_file, row["id"], {"status": "running"})
+        lease = Execution.open(self.context)
+        self.assertIsNotNone(lease)
+        with lease:
+            self.assertEqual(lease.recover(), [])
+        self.assertEqual(
+            pr.read_tasks_jsonl(self.context.tasks_file)[0]["status"],
+            "running",
+        )
 
     def test_explicit_run_steps_skip_unselected_runner_preflight(self):
         steps = self.workflow("mixed")

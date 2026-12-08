@@ -64,6 +64,11 @@ def dispatch_runner_step(
 ) -> RunnerResult:
     """Persist dispatch intent before start and native evidence before returning."""
     lease.assert_held(context)
+    rows = pr.read_tasks_jsonl(context.tasks_file)
+    index = pr.find_task_index(rows, request.ref.task_id)
+    if index is None:
+        raise ConfigurationError(f"Task no longer exists: {request.ref.task_id}")
+    require_legacy_admission(context.tasks_file, rows[index])
     report = runner.preflight(request)
     if not report.available:
         raise ConfigurationError("; ".join(report.reasons) or "Runner unavailable")
@@ -125,14 +130,14 @@ def preflight(
             max_month = (
                 pr.current_month_number() if context.month_gate and task_id is None else None
             )
-            index = (
-                pr.find_task_index(tasks, task_id)
-                if task_id is not None
-                else pr.find_next_todo(tasks, max_month)
-            )
-            if task_id is not None and index is None:
-                raise ValueError(f"Task id not found: {task_id}")
-            tasks = [tasks[index]] if index is not None else []
+            if task_id is not None:
+                index = pr.find_task_index(tasks, task_id)
+                if index is None:
+                    raise ValueError(f"Task id not found: {task_id}")
+                tasks = [tasks[index]]
+            else:
+                selected = pr.select_automatic_legacy_todo(tasks, context.tasks_file, max_month)
+                tasks = [tasks[selected.task_index]] if selected.task_index is not None else []
         for task in tasks:
             try:
                 require_legacy_admission(context.tasks_file, task)

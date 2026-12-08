@@ -24,6 +24,7 @@ from flowforge_storage import (
     atomic_json,
     read_tasks_jsonl,
     recover_stale_running_tasks,
+    require_queue_writable,
     upsert_runner_history,
     validate_queue_rows_for_write,
 )
@@ -444,9 +445,13 @@ def assert_dispatch_allowed(
 def recover_stale_attempts(context: RuntimeContext, *, lease: ExecutionLocks) -> list[str]:
     """Recover legacy stale rows only where durable admission permits it."""
     lease.assert_held(context)
-    if _read_guard(context) is not None or not context.tasks_file.exists():
+    if not context.tasks_file.exists():
+        require_queue_writable(context.tasks_file)
         return []
+    require_queue_writable(context.tasks_file)
     validate_queue_rows_for_write(read_tasks_jsonl(context.tasks_file))
+    if _read_guard(context) is not None:
+        return []
     excluded = set()
     for task_id, record in _records(context):
         if record["phase"] == "terminal":

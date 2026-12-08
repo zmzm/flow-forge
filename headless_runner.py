@@ -17,7 +17,6 @@ from typing import Any
 
 import pipeline_runner as pr
 from flowforge_execution import ConfigurationError
-from flowforge_storage import QueuePolicyError, require_legacy_admission
 from notifications import Notifier
 from notifications.base import parse_bool
 
@@ -239,7 +238,7 @@ def run_batch(
     outcomes: list[TaskOutcome] = []
     reason = "queue_empty"
     processed = 0
-    skipped_dependencies: set[str] = set()
+    blocked_dependency_ids: tuple[str, ...] = ()
 
     try:
         recovered = execution.recover() if execution else pr.recover_stale_running_tasks(tasks_file)
@@ -274,36 +273,28 @@ def run_batch(
         except (FileNotFoundError, ValueError) as exc:
             raise ValueError(f"Cannot read tasks file {tasks_file}: {exc}") from exc
 
-        candidates = (
-            tasks
-            if task_id is not None
-            else [task for task in tasks if str(task.get("id") or "") not in skipped_dependencies]
-        )
-        idx = (
-            pr.find_task_index(tasks, task_id)
-            if task_id is not None
-            else pr.find_next_todo(candidates, max_month)
-        )
-        if idx is None:
-            if single:
+        if task_id is not None:
+            idx = pr.find_task_index(tasks, task_id)
+            if idx is None:
                 raise ValueError(f"Task id not found: {task_id}")
-            if any(t.get("status", "todo") == "todo" for t in tasks):
-                reason = "month_gated"
-            else:
-                reason = "queue_empty"
-            break
-
-        task = candidates[idx]
-        selected_id = str(task.get("id") or f"task{idx + 1}")
-        if task_id is None:
-            try:
-                require_legacy_admission(tasks_file, task)
-            except QueuePolicyError as exc:
-                if exc.reason != "pool_dependencies":
-                    raise
-                skipped_dependencies.add(selected_id)
-                logger.info("Task %s skipped: %s", selected_id, exc)
-                continue
+            task = tasks[idx]
+            selected_id = str(task.get("id") or f"task{idx + 1}")
+        else:
+            selection = pr.select_automatic_legacy_todo(tasks, tasks_file, max_month)
+            for dependency_id in selection.dependency_ids:
+                logger.info("Task %s skipped: unresolved platform dependencies", dependency_id)
+            if selection.task_index is None:
+                if selection.dependency_ids:
+                    reason = "pool_dependencies"
+                    blocked_dependency_ids = selection.dependency_ids
+                elif selection.future_todo:
+                    reason = "month_gated"
+                else:
+                    reason = "queue_empty"
+                break
+            idx = selection.task_index
+            task = tasks[idx]
+            selected_id = str(task.get("id") or f"task{idx + 1}")
         title = task_title(task, project_dir)
         logger.info("Task selected: %s", selected_id)
         notifier.task_started(
@@ -412,6 +403,23 @@ def run_batch(
         if not quiet:
             print(message)
         logger.info("Month gate: stopping (%s)", message)
+        notifier.run_completed(
+            {
+                **project_fields,
+                "results": [],
+                "completed": 0,
+                "failed": 0,
+                "duration_sec": duration,
+                "reason": reason,
+                "message": message,
+            }
+        )
+    elif reason == "pool_dependencies":
+        held = len(set(blocked_dependency_ids))
+        message = f"{held} TODO task(s) await platform dependency recovery."
+        if not quiet:
+            print(message)
+        logger.info("Platform dependencies pending: stopping (%s)", message)
         notifier.run_completed(
             {
                 **project_fields,

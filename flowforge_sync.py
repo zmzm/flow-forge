@@ -187,6 +187,8 @@ def _reset_task(context: RuntimeContext, task_id: str) -> None:
         task = tasks[index]
         if task.get("status") == "running":
             raise ValueError("Cannot reset a running task")
+        storage.require_queue_writable(context.tasks_file)
+        storage.validate_queue_rows_for_write(tasks)
         task.setdefault("history", []).append(
             {
                 **{

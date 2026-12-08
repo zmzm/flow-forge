@@ -10,6 +10,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
+from uuid import uuid4
 
 from tests import _bootstrap as _bootstrap
 
@@ -321,6 +322,43 @@ class RunnerAdmissionTests(unittest.TestCase):
             )
         self.assertEqual(before, self.context.tasks_file.read_bytes())
         self.admission()
+
+    def test_platform_run_id_is_immutable_in_common_upsert(self):
+        run_id = str(uuid4())
+        storage.write_tasks_jsonl(
+            self.context.tasks_file,
+            [
+                {
+                    "id": "one",
+                    "history": [
+                        {
+                            "runner_schema_version": 1,
+                            "ref": {"attempt_id": "attempt-1"},
+                            "platform_run_id": run_id,
+                        }
+                    ],
+                }
+            ],
+        )
+        storage.upsert_runner_history(
+            self.context.tasks_file,
+            "one",
+            "attempt-1",
+            {"runner_schema_version": 1, "ref": {"attempt_id": "attempt-1"}},
+        )
+        self.assertEqual(self.rows()[0]["history"][0]["platform_run_id"], run_id)
+        with self.assertRaisesRegex(ValueError, "platform_run_id is immutable"):
+            storage.upsert_runner_history(
+                self.context.tasks_file,
+                "one",
+                "attempt-1",
+                {
+                    "runner_schema_version": 1,
+                    "ref": {"attempt_id": "attempt-1"},
+                    "platform_run_id": str(uuid4()),
+                },
+            )
+        self.assertEqual(self.rows()[0]["history"][0]["platform_run_id"], run_id)
 
     def test_closed_or_wrong_lease_is_rejected(self):
         wrong = replace(self.context, runs_dir=self.base / "wrong-runs")
