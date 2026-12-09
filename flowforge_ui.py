@@ -22,7 +22,7 @@ from textual.widgets import Button, DataTable, Footer, Header, Input, RichLog, S
 import pipeline_runner as runner
 from flowforge_cli import ui_main as main
 from flowforge_config import RuntimeContext
-from flowforge_execution import Execution
+from flowforge_execution import Execution, preflight
 from flowforge_models import StepConfig
 from flowforge_navigation import ProjectScope, project_scope
 from flowforge_navigation_ui import MainMenuScreen, NavigationHelp, ProjectsScreen
@@ -684,6 +684,11 @@ class ProjectTasksScreen(Screen):
             self._set_status("Another FlowForge process is active; finish it before running here")
             return
         try:
+            report = preflight(self.context, task_id, comprehensive=False)
+            if not report["ok"]:
+                lock.close()
+                self._set_status("; ".join(report["issues"]))
+                return
             lock.recover()
         except (OSError, ValueError, RuntimeError) as exc:
             lock.close()

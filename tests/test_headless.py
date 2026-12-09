@@ -4,11 +4,14 @@ import json
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
+from uuid import uuid4
 
 from tests import _bootstrap as _bootstrap
 
 # isort: split
 
+import flowforge_pool_models as models
 import headless_runner as hr
 import pipeline_runner as pr
 from notifications import NullNotifier
@@ -35,6 +38,27 @@ def write_tasks(tasks):
 
 def make_task(task_id, status="todo"):
     return {"id": task_id, "status": status, "task_file": f"/tmp/{task_id}.md"}
+
+
+def make_platform_task(task_id, status="todo"):
+    row = make_task(task_id, status)
+    target = models.TaskRef(uuid4(), uuid4(), uuid4(), "upstream")
+    row["platform_schema_version"] = 1
+    row["platform_task_ref"] = models.TaskRef(uuid4(), uuid4(), uuid4(), task_id).to_json()
+    row["platform_policy"] = {
+        "schema_version": 1,
+        "overrides": {},
+        "pool": {
+            "revision": 1,
+            "dependencies": [
+                models.Dependency(
+                    target,
+                    models.DependencySelector.exact(1, "0" * 64),
+                ).to_json()
+            ],
+        },
+    }
+    return row
 
 
 def ok_result(task_id):
@@ -209,6 +233,61 @@ class MonthGateTests(HeadlessTestCase):
         self.assertEqual(seen, ["f9-d2"])
         self.assertEqual(outcome.reason, "month_gated")
 
+    def test_batch_skips_platform_dependencies_and_runs_next_legacy_task(self):
+        write_tasks([make_platform_task("f9-dep"), make_task("f8-next")])
+        seen = []
+        stateful = stateful_run_task(ok_result)
+
+        def run_task(task_id, callback):
+            seen.append(task_id)
+            return stateful(task_id, callback)
+
+        with mock.patch.object(
+            pr, "select_automatic_legacy_todo", wraps=pr.select_automatic_legacy_todo
+        ) as selection:
+            outcome = hr.run_batch(
+                self.config(),
+                self.notifier,
+                run_task=run_task,
+                now=self.SEPTEMBER,
+            )
+        self.assertEqual(seen, ["f8-next"])
+        self.assertEqual(outcome.completed, 1)
+        self.assertEqual(outcome.reason, "pool_dependencies")
+        self.assertEqual(self.pr_row_status("f9-dep"), "todo")
+        self.assertEqual(selection.call_args.args[-1], 9)
+
+    def test_only_dependency_rows_report_pool_dependencies_without_fnone(self):
+        write_tasks([make_platform_task("f9-dep")])
+        seen = []
+
+        def run_task(task_id, callback):
+            seen.append(task_id)
+            return ok_result(task_id)
+
+        outcome = hr.run_batch(
+            self.config(),
+            self.notifier,
+            run_task=run_task,
+            now=self.SEPTEMBER,
+        )
+        self.assertEqual(seen, [])
+        self.assertEqual(outcome.outcomes, [])
+        self.assertEqual(outcome.reason, "pool_dependencies")
+        self.assertEqual(outcome.exit_code, hr.EXIT_OK)
+        summary = [e for e in self.notifier.events if e[0] == "run_completed"][0][1]
+        self.assertEqual(summary["reason"], "pool_dependencies")
+        self.assertNotIn("fNone", summary["message"])
+        self.assertIn("platform dependency", summary["message"])
+
+    def pr_row_status(self, task_id):
+        rows = [
+            json.loads(line)
+            for line in pr.TASKS_FILE.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        return next(row["status"] for row in rows if row["id"] == task_id)
+
     def test_stops_when_only_future_months_remain(self):
         write_tasks(
             [
@@ -312,6 +391,25 @@ class MonthGateTests(HeadlessTestCase):
         rows = {r["id"]: r["status"] for r in pr.read_tasks_jsonl(pr.TASKS_FILE)}
         self.assertEqual(rows["stale"], "failed")
         self.assertEqual([o.task_id for o in outcome.outcomes], ["fresh"])
+        self.assertEqual(outcome.exit_code, hr.EXIT_OK)
+
+    def test_stale_dependency_running_row_is_preserved_for_platform_recovery(self):
+        write_tasks(
+            [
+                make_platform_task("f9-dep", status="running"),
+                make_task("f8-next"),
+            ]
+        )
+        config = hr.BatchConfig(max_tasks=5, stop_on_failure=True, max_runtime_seconds=0)
+        outcome = hr.run_batch(
+            config,
+            self.notifier,
+            run_task=stateful_run_task(ok_result),
+            now=self.SEPTEMBER,
+        )
+        rows = {r["id"]: r["status"] for r in pr.read_tasks_jsonl(pr.TASKS_FILE)}
+        self.assertEqual(rows["f9-dep"], "running")
+        self.assertEqual([o.task_id for o in outcome.outcomes], ["f8-next"])
         self.assertEqual(outcome.exit_code, hr.EXIT_OK)
 
     def test_null_notifier_works(self):

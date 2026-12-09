@@ -14,7 +14,7 @@ import subprocess as subprocess
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import flowforge_opencode as opencode
 import flowforge_workflows as workflows
@@ -45,7 +45,13 @@ from flowforge_runners import (
     SessionRef,
     project_legacy_event,
 )
-from flowforge_storage import _persist_task_update, find_task_index, read_tasks_jsonl
+from flowforge_storage import (
+    QueuePolicyError,
+    _persist_task_update,
+    find_task_index,
+    read_tasks_jsonl,
+    require_legacy_admission,
+)
 from flowforge_storage import acquire_lock as acquire_lock
 from flowforge_storage import recover_stale_running_tasks as recover_stale_running_tasks
 from flowforge_storage import release_lock as release_lock
@@ -213,6 +219,41 @@ def find_next_todo(tasks: list[dict[str, Any]], max_month: int | None = None) ->
                 continue
         return i
     return None
+
+
+class AutomaticTodoSelection(NamedTuple):
+    task_index: int | None
+    future_todo: bool
+    dependency_ids: tuple[str, ...]
+
+
+def select_automatic_legacy_todo(
+    tasks: list[dict[str, Any]], tasks_file: Path, max_month: int | None = None
+) -> AutomaticTodoSelection:
+    """Select the first legacy-admissible TODO row, sharing admission policy.
+
+    Month-gated future rows are recorded but not selected. Pool rows with
+    unresolved dependencies are skipped for platform recovery; any other
+    admission failure (invalid policy or import fence) raises.
+    """
+    dependency_ids: list[str] = []
+    future_todo = False
+    for i, task in enumerate(tasks):
+        if task.get("status", "todo") != "todo":
+            continue
+        month = task_month_number(task.get("id"))
+        if max_month is not None and month is not None and month > max_month:
+            future_todo = True
+            continue
+        try:
+            require_legacy_admission(tasks_file, task)
+        except QueuePolicyError as exc:
+            if exc.reason != "pool_dependencies":
+                raise
+            dependency_ids.append(str(task.get("id") or f"task{i + 1}"))
+            continue
+        return AutomaticTodoSelection(i, future_todo, tuple(dependency_ids))
+    return AutomaticTodoSelection(None, future_todo, tuple(dependency_ids))
 
 
 def resolve_file(path_like: str, base: Path) -> Path:
@@ -707,6 +748,7 @@ def run_selected_task(
         raise ValueError(f"Task source disappeared; sync before running: {selected_id}")
     if task.get("source_changed"):
         raise ValueError(f"Task source changed; explicitly reset before running: {selected_id}")
+    require_legacy_admission(tasks_file, task)
     all_steps = build_pipeline_steps(
         task=task,
         task_file=task_file,

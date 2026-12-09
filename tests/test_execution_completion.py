@@ -5,16 +5,21 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
+from uuid import uuid4
 
 from tests import _bootstrap as _bootstrap
 
 # isort: split
 
+import flowforge_attempts as attempts
+import flowforge_storage as storage
 import pipeline_runner as pr
 from flowforge_config import resolve_context
 from flowforge_execution import Execution, dispatch_runner_step, preflight
 from flowforge_opencode import RunControl
+from flowforge_pool_models import Dependency, DependencySelector, TaskRef
 from flowforge_runners import (
+    ArtifactRef,
     AttemptRef,
     Capability,
     RunnerEvent,
@@ -434,6 +439,74 @@ class RunnerPreflightTests(ProjectCase):
         self.assertFalse(report["ok"])
         self.assertIn("OpenCode executable not found", str(report["issues"]))
 
+    def _dependency_row(self):
+        self.task()
+        sync(self.context)
+        from flowforge_pool_migration import apply_import
+
+        apply_import(self.context, actor="test")
+        rows = pr.read_tasks_jsonl(self.context.tasks_file)
+        row = rows[0]
+        target = TaskRef(uuid4(), uuid4(), uuid4(), "upstream")
+        policy = row["platform_policy"]["pool"]
+        policy["dependencies"] = [
+            Dependency(target, DependencySelector.exact(1, "0" * 64)).to_json()
+        ]
+        storage.write_tasks_jsonl(self.context.tasks_file, rows)
+        return row
+
+    def test_direct_dispatch_rechecks_dependency_row_before_adapter_preflight(self):
+        row = self._dependency_row()
+        request = RunnerRequest(
+            AttemptRef(
+                str(self.context.workspace),
+                str(self.context.tasks_file),
+                row["id"],
+                "attempt-direct-guard",
+                None,
+            ),
+            "s0",
+            self.context.workspace,
+            "run",
+            (),
+            (),
+            StepSnapshot(
+                "planner",
+                "codex",
+                "runtime",
+                None,
+                None,
+                None,
+                {},
+                "snapshot-digest",
+                frozenset(),
+            ),
+            (),
+            30,
+            None,
+        )
+        runner = mock.Mock()
+        runner.preflight.side_effect = AssertionError("adapter preflight must not run")
+        lease = acquire_execution(self.context)
+        assert lease is not None
+        self.addCleanup(lease.close)
+        with self.assertRaisesRegex(ValueError, "unresolved platform dependencies"):
+            dispatch_runner_step(self.context, lease, request, runner, lambda _: None)
+        runner.preflight.assert_not_called()
+        runner.start.assert_not_called()
+
+    def test_recovery_preserves_stale_dependency_row_under_lease(self):
+        row = self._dependency_row()
+        storage.update_task(self.context.tasks_file, row["id"], {"status": "running"})
+        lease = Execution.open(self.context)
+        self.assertIsNotNone(lease)
+        with lease:
+            self.assertEqual(lease.recover(), [])
+        self.assertEqual(
+            pr.read_tasks_jsonl(self.context.tasks_file)[0]["status"],
+            "running",
+        )
+
     def test_explicit_run_steps_skip_unselected_runner_preflight(self):
         steps = self.workflow("mixed")
         steps.append(
@@ -533,6 +606,97 @@ class RunnerPreflightTests(ProjectCase):
         pr._persist_task_update(self.context.tasks_file, task_id, {"status": "failed"})
         self.invoke("reset", "--project", "one", "--task-id", task_id)
         self.assertEqual(pr.read_tasks_jsonl(self.context.tasks_file)[0]["status"], "todo")
+
+    def test_platform_run_binding_persists_before_spawn_and_through_terminal(self):
+        self.task()
+        sync(self.context)
+        import flowforge_pool_migration as migration
+
+        migration.apply_import(self.context, actor="test")
+        rows = pr.read_tasks_jsonl(self.context.tasks_file)
+        task_ref = TaskRef.from_json(rows[0]["platform_task_ref"])
+        output = self.workspace / "binding-output.md"
+        output.write_text("# Binding output\n")
+        request = RunnerRequest(
+            AttemptRef(
+                str(self.workspace),
+                str(self.context.tasks_file),
+                str(rows[0]["id"]),
+                "attempt-binding",
+                None,
+            ),
+            "s0",
+            self.workspace,
+            "run",
+            (),
+            (ArtifactRef("output", output, None, True),),
+            StepSnapshot(
+                "review",
+                "codex",
+                "runtime",
+                None,
+                None,
+                None,
+                {},
+                "snapshot-digest",
+                frozenset(),
+            ),
+            (),
+            30,
+            None,
+        )
+        runner = mock.Mock()
+        runner.preflight.return_value = RunnerReport(True, (), {}, None)
+        runner.start.side_effect = lambda start_request, sink: (
+            self.assertIn("platform_run_id", self._history_entry(rows[0]["id"])),
+            sink(
+                RunnerEvent(
+                    start_request.ref,
+                    start_request.step_id,
+                    1,
+                    "2026-12-08T00:00:00+00:00",
+                    "process",
+                    {"pid": 123, "identity": "fixture:codex"},
+                )
+            ),
+            mock.Mock(wait=lambda: RunnerResult("succeeded", None, 0, None, True, ())),
+        )[-1]
+        lease = acquire_execution(self.context)
+        assert lease is not None
+        self.addCleanup(lease.close)
+        with mock.patch.object(Path, "home", return_value=self.base):
+            result = dispatch_runner_step(self.context, lease, request, runner, lambda _: None)
+            attempts.accept_step_outputs(
+                self.context,
+                request.ref,
+                "s0",
+                {output: hashlib.sha256(output.read_bytes()).hexdigest()},
+                lease=lease,
+            )
+            attempts.finalize_attempt(
+                self.context,
+                request.ref,
+                "succeeded",
+                lease=lease,
+            )
+        self.assertEqual(result.outcome, "succeeded")
+        runner.start.assert_called_once()
+        entry = self._history_entry(rows[0]["id"])
+        run_id = entry["platform_run_id"]
+        run_ref = attempts.platform_run_ref(entry, task_ref)
+        self.assertEqual(run_ref.task, task_ref)
+        self.assertEqual(str(run_ref.run_id), run_id)
+
+    def _history_entry(self, task_id):
+        row = pr.read_tasks_jsonl(self.context.tasks_file)[0]
+        self.assertEqual(row["id"], task_id)
+        matches = [
+            entry
+            for entry in row["history"]
+            if entry.get("ref", {}).get("attempt_id") == "attempt-binding"
+        ]
+        self.assertEqual(len(matches), 1)
+        return matches[0]
 
     def test_runner_list_never_starts_model(self):
         with mock.patch("subprocess.Popen", side_effect=AssertionError("process started")):

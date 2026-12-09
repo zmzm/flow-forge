@@ -13,6 +13,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
+import flowforge_pool_models as models
 import flowforge_requests as requests
 import flowforge_service as service
 import flowforge_storage as storage
@@ -70,6 +71,58 @@ class ServiceTests(ProjectCase):
         path = self.api.state / (record["run_id"] + ".json")
         storage.atomic_json(path, record)
         return path
+
+    def add_dependency(self):
+        import flowforge_pool_migration as migration
+
+        migration.apply_import(self.context, actor="test")
+        rows = storage.read_tasks_jsonl(self.context.tasks_file)
+        task_ref = models.TaskRef.from_json(rows[0]["platform_task_ref"])
+        policy = rows[0]["platform_policy"]["pool"]
+        policy["dependencies"] = [
+            models.Dependency(
+                task_ref,
+                models.DependencySelector.exact(1, "0" * 64),
+            ).to_json()
+        ]
+        storage.write_tasks_jsonl(self.context.tasks_file, rows)
+
+    def test_duplicate_receipt_returns_before_preflight(self):
+        self.accepted_record()
+        with mock.patch.object(
+            service,
+            "preflight",
+            side_effect=AssertionError("duplicate receipt must not preflight"),
+        ) as check:
+            value = self.api.submit(self.data)
+        check.assert_not_called()
+        self.assertEqual(value["run_id"], "execution-" + self.data["request_id"])
+
+    def test_dependency_rejects_api_submit_before_claim_and_worker_after_claim(self):
+        path = self.accepted_record()
+        self.add_dependency()
+        blocked = {**self.data, "request_id": str(uuid.uuid4())}
+        with mock.patch.object(
+            service.subprocess,
+            "Popen",
+            side_effect=AssertionError("blocked task spawned"),
+        ) as spawn:
+            with self.assertRaisesRegex(requests.Failure, "EXECUTION_PREFLIGHT_FAILED"):
+                self.api.submit(blocked)
+        spawn.assert_not_called()
+        self.assertTrue(path.is_file())
+
+        with mock.patch.object(
+            requests.Execution,
+            "run_task",
+            side_effect=AssertionError("worker spawned a blocked task"),
+        ) as worker:
+            code = requests.run_record(path)
+        worker.assert_not_called()
+        self.assertEqual(code, 1)
+        record = json.loads(path.read_text())
+        self.assertEqual(record["process_status"], "rejected")
+        self.assertEqual(record["error"], "EXECUTION_PREFLIGHT_FAILED")
 
     def test_exact_task_native_history_and_idempotency_even_after_later_cli_attempt(self):
         with ThreadPoolExecutor(max_workers=2) as pool:

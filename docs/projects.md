@@ -84,6 +84,7 @@ the standard three-step workflow, including its explicit model overrides.
 /opt/flowforge/flowforge sync --project smart-home --json
 /opt/flowforge/flowforge run --project smart-home --sync --max-tasks 3 --json
 /opt/flowforge/flowforge status --project smart-home --json
+/opt/flowforge/flowforge pool list --json
 python3 /opt/flowforge/tasks-ui.py --project website
 /opt/flowforge/flowforge ui
 ```
@@ -236,6 +237,50 @@ OpenCode policy can override ordinary settings. Existing global OpenCode config
 is never overwritten. Model metadata comes from the same selected definition that
 is snapshotted; a workflow model remains an explicit `--model` override. FlowForge rejects OPENCODE_CONFIG_CONTENT overrides of selected agents because
 OpenCode loads that content later; unrelated environment configuration is preserved.
+
+## Shared task pool
+
+The read-only pool command projects every registered project through one immutable
+queue snapshot and the native attempt history. It never writes queues, identity,
+history or acceptance data and never takes execution locks.
+
+```bash
+flowforge pool list --json
+flowforge pool list --project smart-home --json
+flowforge pool list --state blocked --json
+flowforge pool import --project smart-home --json                 # dry-run only
+flowforge pool import --project smart-home --apply --actor YOU --json
+flowforge pool recover --project smart-home --action resume --actor YOU --json
+flowforge pool recover --project smart-home --action rollback --actor YOU --json
+flowforge pool rebind --project smart-home \
+  --previous-workspace /old/workspace --previous-queue /old/tasks.jsonl \
+  --actor YOU --reason "workspace moved" --json
+```
+
+Pool JSON uses `pool_schema_version: 1`. `tasks` contains `task_ref` (project,
+workspace and queue UUID plus the local task ID), `registration`, computed `state`,
+`reasons` and `run_refs`. `project_errors` reports per-registration failures as
+`project` and a stable `reason` code. A successful list may return partial
+`project_errors` with exit 0; healthy projects are still projected. Unknown
+`--project` filters and malformed CLI input return exit 2.
+
+`pool list` reads registrations and identity metadata once, validates each
+binding's locators and ownership across all known bindings, and quarantines
+malformed registrations, invalid identities, queue read failures and UUID/locator
+conflicts. It does not synthesize temporary platform IDs for unimported projects.
+The graph is computed from the full snapshot before `--project`/`--state` filters
+are applied, so a dependency through a project outside the filtered result still
+affects the visible state. Multiple queues are not a globally atomic snapshot, and
+a pool read is not an admission or dispatch decision.
+
+`pool import` is read-only unless `--apply` is present. Import, recover and rebind
+share the durable identity/migration owner API: they acquire canonical execution
+locks, then the platform registry lock, then the queue mutation lock. Rebind
+requires the stored identity to match `--previous-workspace` and
+`--previous-queue` exactly and blocks when the new queue is already owned by
+another binding. Production acceptance evidence remains unconnected until FP-08;
+dependency-managed platform rows are never dispatched through the legacy
+`flowforge run` or `run-task.py` paths.
 
 ## Reliability and monitoring
 

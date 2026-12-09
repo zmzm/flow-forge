@@ -11,18 +11,22 @@ import hashlib
 import json
 import os
 import re
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from flowforge_config import RuntimeContext
+from flowforge_pool_models import RunRef, TaskRef
 from flowforge_runners import AttemptRef, RunnerEvent, RunnerRequest, RunnerResult
 from flowforge_storage import (
     ExecutionLocks,
     atomic_json,
     read_tasks_jsonl,
     recover_stale_running_tasks,
+    require_queue_writable,
     upsert_runner_history,
+    validate_queue_rows_for_write,
 )
 
 TERMINAL = frozenset({"succeeded", "failed", "cancelled", "timed_out"})
@@ -91,6 +95,16 @@ def _result_valid(result: Any, workspace: str, runner: str) -> bool:
 def _validate_record(record: dict[str, Any]) -> None:
     """Reject corrupt evidence before it can grant terminal/replay privileges."""
     ref = record["ref"]
+    platform_run_id = record.get("platform_run_id")
+    if platform_run_id is not None:
+        if not isinstance(platform_run_id, str):
+            raise ValueError("platform_run_id must be a canonical UUID string")
+        try:
+            parsed = uuid.UUID(platform_run_id)
+        except ValueError as error:
+            raise ValueError("platform_run_id must be a canonical UUID string") from error
+        if str(parsed) != platform_run_id:
+            raise ValueError("platform_run_id must be a canonical UUID string")
     seen: set[str] = set()
     if not isinstance(record.get("reconciliation_receipts"), list):
         raise ValueError("Invalid reconciliation receipts")
@@ -265,6 +279,28 @@ def project_runner_history(
     }
 
 
+def platform_run_ref(entry: Mapping[str, Any], task_ref: TaskRef) -> RunRef | None:
+    """Read one native attempt's platform binding without inventing an ID."""
+    value = entry.get("platform_run_id")
+    if value is not None:
+        if not isinstance(value, str):
+            raise ValueError("platform_run_id must be a canonical UUID string")
+        try:
+            parsed = uuid.UUID(value)
+        except ValueError as error:
+            raise ValueError("platform_run_id must be a canonical UUID string") from error
+        if str(parsed) != value:
+            raise ValueError("platform_run_id must be a canonical UUID string")
+        return RunRef(task_ref, parsed)
+    legacy = entry.get("platform_run_ref")
+    if legacy is None:
+        return None
+    run_ref = RunRef.from_json(legacy)
+    if run_ref.task != task_ref:
+        raise ValueError("platform_run_ref belongs to another task")
+    return run_ref
+
+
 def _records(context: RuntimeContext) -> list[tuple[str, dict[str, Any]]]:
     records: list[tuple[str, dict[str, Any]]] = []
     for task in read_tasks_jsonl(context.tasks_file):
@@ -310,6 +346,20 @@ def _history(context: RuntimeContext, ref: AttemptRef) -> dict[str, Any]:
     if len(matches) != 1:
         raise ValueError("Runner history is missing or ambiguous")
     return matches[0]
+
+
+def _new_platform_run_id(context: RuntimeContext, task_id: str) -> str | None:
+    for task in read_tasks_jsonl(context.tasks_file):
+        if task.get("id") != task_id:
+            continue
+        if not (
+            "platform_task_ref" in task
+            or "platform_schema_version" in task
+            or task.get("platform_policy", {}).get("pool") is not None
+        ):
+            return None
+        return str(uuid.uuid4())
+    raise ValueError(f"Task no longer exists: {task_id}")
 
 
 def _step(record: dict[str, Any], step_id: str) -> dict[str, Any]:
@@ -395,7 +445,12 @@ def assert_dispatch_allowed(
 def recover_stale_attempts(context: RuntimeContext, *, lease: ExecutionLocks) -> list[str]:
     """Recover legacy stale rows only where durable admission permits it."""
     lease.assert_held(context)
-    if _read_guard(context) is not None or not context.tasks_file.exists():
+    if not context.tasks_file.exists():
+        require_queue_writable(context.tasks_file)
+        return []
+    require_queue_writable(context.tasks_file)
+    validate_queue_rows_for_write(read_tasks_jsonl(context.tasks_file))
+    if _read_guard(context) is not None:
         return []
     excluded = set()
     for task_id, record in _records(context):
@@ -544,6 +599,7 @@ def prepare_step(
         _verify_outputs(record["steps"][-1])
     else:
         assert_dispatch_allowed(context, request.ref.task_id, lease=lease)
+        platform_run_id = _new_platform_run_id(context, request.ref.task_id)
         record = {
             "runner_schema_version": 1,
             "ref": _ref(request.ref),
@@ -555,6 +611,8 @@ def prepare_step(
             "session_id": None,
             "ok": False,
         }
+        if platform_run_id is not None:
+            record["platform_run_id"] = platform_run_id
         if presentation is not None:
             for key in ("log_path", "previous_session_id", "session_strategy"):
                 record[key] = presentation.get(key)

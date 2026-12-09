@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import os
 from pathlib import Path
 from typing import Any, TypedDict
 
+import flowforge_pool_identity as identity
+import flowforge_pool_migration as migration
+import flowforge_runner_config as runner_config
 import flowforge_storage as storage
 from flowforge_attempts import assert_dispatch_allowed
 from flowforge_config import RuntimeContext
@@ -62,6 +66,13 @@ def plan_sync(context) -> tuple[list[dict[str, Any]], SyncReport]:
     tasks = storage.read_tasks_jsonl(context.tasks_file) if context.tasks_file.exists() else []
     validate_queue(tasks)
     tasks = [dict(task) for task in tasks]
+    try:
+        binding = identity.read_valid_identity(context)
+    except identity.IdentityConflict as error:
+        raise migration.MigrationError("stale_identity", str(error)) from error
+    has_platform_rows = any("platform_task_ref" in task for task in tasks)
+    if binding is None and has_platform_rows:
+        raise ValueError("Platform queue rows require a project identity")
     by_source = {task["source_key"]: task for task in tasks if "source_key" in task}
     by_id = {task["id"]: task for task in tasks}
     report: SyncReport = {
@@ -80,18 +91,48 @@ def plan_sync(context) -> tuple[list[dict[str, Any]], SyncReport]:
             if task_id in by_id:
                 raise ValueError(f"Discovered task ID collides with queue entry: {task_id}")
             row = {"id": task_id, "source_key": key, "status": "todo", **source}
+            if binding is not None:
+                row["platform_schema_version"] = 1
+                row["platform_task_ref"] = binding.task_ref(task_id).to_json()
+                row["platform_policy"] = runner_config.encode_task_platform_policy(
+                    {}, migration.TaskPolicy(source_hash=str(source["source_hash"])).to_json()
+                )
             tasks.append(row)
             by_id[task_id] = row
             report["added"].append(task_id)
             continue
+        if binding is not None and "platform_task_ref" not in row:
+            if "platform_schema_version" in row:
+                raise ValueError("Platform queue row is missing a task reference")
+            row["platform_schema_version"] = 1
+            row["platform_task_ref"] = binding.task_ref(str(row["id"])).to_json()
+            overrides = runner_config.decode_task_platform_policy(row).overrides
+            row["platform_policy"] = runner_config.encode_task_platform_policy(
+                overrides,
+                migration.TaskPolicy(source_hash=str(source["source_hash"])).to_json(),
+            )
         if row.get("source_missing"):
             report["restored"].append(row["id"])
         row["source_missing"] = False
         row["task_file"] = source["task_file"]
-        if row.get("source_hash") != source["source_hash"]:
+        policy = migration.read_task_policy(context, row) if binding is not None else None
+        effective_hash = row.get("source_hash") if policy is None else policy.source_hash
+        if effective_hash != source["source_hash"]:
             report["changed"].append(row["id"])
             row["source_changed"] = True
             row["observed_source_hash"] = source["source_hash"]
+            if policy is not None:
+                updated_policy = dataclasses.replace(
+                    policy,
+                    revision=policy.revision + 1,
+                    source_hash=str(source["source_hash"]),
+                    actor="sync",
+                    reason="source_hash_changed",
+                ).to_json()
+                row["platform_policy"] = runner_config.encode_task_platform_policy(
+                    runner_config.decode_task_platform_policy(row).overrides,
+                    updated_policy,
+                )
         else:
             row.pop("source_changed", None)
             row.pop("observed_source_hash", None)
@@ -146,6 +187,8 @@ def _reset_task(context: RuntimeContext, task_id: str) -> None:
         task = tasks[index]
         if task.get("status") == "running":
             raise ValueError("Cannot reset a running task")
+        storage.require_queue_writable(context.tasks_file)
+        storage.validate_queue_rows_for_write(tasks)
         task.setdefault("history", []).append(
             {
                 **{
@@ -181,4 +224,15 @@ def _reset_task(context: RuntimeContext, task_id: str) -> None:
             task.pop(key, None)
         if task.get("observed_source_hash"):
             task["source_hash"] = task.pop("observed_source_hash")
+            if "platform_task_ref" in task:
+                policy = migration.read_task_policy(context, task)
+                updated_policy = dataclasses.replace(
+                    policy,
+                    source_hash=task["source_hash"],
+                    actor="sync",
+                    reason="source_hash_reset",
+                ).to_json()
+                task["platform_policy"] = runner_config.encode_task_platform_policy(
+                    runner_config.decode_task_platform_policy(task).overrides, updated_policy
+                )
         storage.write_tasks_jsonl(context.tasks_file, tasks)
