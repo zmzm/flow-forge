@@ -87,6 +87,28 @@ def migration_module():
 
 
 class ImportTests(PoolMigrationCase):
+    def test_recover_rejects_blank_actor_before_leases_and_files(self):
+        migration = migration_module()
+        self.history_row()
+
+        with mock.patch.object(
+            migration,
+            "_publish_fence",
+            side_effect=self.crash_after_publishing_fence(),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "crash after durable intent"):
+                migration.apply_import(self.context, actor="tester")
+
+        before = {
+            str(path): path.read_bytes() for path in sorted(self.base.rglob("*")) if path.is_file()
+        }
+        with self.assertRaisesRegex(ValueError, "requires a non-blank actor"):
+            migration.recover_import(self.context, action="resume", actor=" ")
+        after = {
+            str(path): path.read_bytes() for path in sorted(self.base.rglob("*")) if path.is_file()
+        }
+        self.assertEqual(after, before)
+
     def test_import_preserves_runner_overrides_and_resolve_step(self):
         migration = migration_module()
         self.task()

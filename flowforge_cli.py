@@ -383,6 +383,15 @@ def dispatch(args, allow_legacy=False):
 
 def _dispatch_pool(args: argparse.Namespace) -> tuple[dict, int, object]:
     import flowforge_pool_identity as identity
+
+    try:
+        return _dispatch_pool_action(args)
+    except identity.IdentityConflict as error:
+        raise ValueError(f"{error.reason}: {error}") from error
+
+
+def _dispatch_pool_action(args: argparse.Namespace) -> tuple[dict, int, object]:
+    import flowforge_pool_identity as identity
     import flowforge_pool_migration as migration
     import flowforge_storage as storage
     from flowforge_pool import (
@@ -396,9 +405,8 @@ def _dispatch_pool(args: argparse.Namespace) -> tuple[dict, int, object]:
     from flowforge_pool_models import IdentityBinding
 
     if args.pool_action == "list":
-        if args.project is not None and args.project not in {
-            project["id"] for project in list_projects()
-        }:
+        views = identity.read_registration_views()
+        if args.project is not None and args.project not in {view.registration for view in views}:
             raise ValueError(f"Unknown project: {args.project}")
         snapshots = tuple(
             _pool_project_snapshot(
@@ -407,7 +415,7 @@ def _dispatch_pool(args: argparse.Namespace) -> tuple[dict, int, object]:
                 PoolProjectSnapshot,
                 storage.read_tasks_jsonl,
             )
-            for view in identity.read_registration_views()
+            for view in views
         )
         result = project_pool(PoolSnapshot(projects=snapshots), ProductionAcceptanceSource())
         filtered = filter_pool(result, project=args.project, state=args.state)

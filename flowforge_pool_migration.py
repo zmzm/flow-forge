@@ -1020,6 +1020,8 @@ def recover_import(
     action: Literal["resume", "rollback"],
     actor: str,
 ) -> ImportReport:
+    if not actor.strip():
+        raise ValueError("pool recover requires a non-blank actor")
     lease = storage.acquire_execution(context)
     if lease is None:
         raise MigrationError("execution_busy", "cannot recover while execution is active")
