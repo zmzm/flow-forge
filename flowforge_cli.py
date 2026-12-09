@@ -127,6 +127,32 @@ def parser():
             cmd.add_argument("runner", choices=("opencode", "codex"))
         selection(cmd)
         output_option(cmd)
+    pool = sub.add_parser("pool", help="Inspect or migrate the shared task pool")
+    pools = pool.add_subparsers(dest="pool_action", required=True)
+    pool_list = pools.add_parser("list", help="Read-only projection across registered projects")
+    pool_list.add_argument("--project")
+    pool_list.add_argument(
+        "--state",
+        choices=("pending", "ready", "review", "blocked", "running", "done"),
+    )
+    output_option(pool_list)
+    pool_import = pools.add_parser("import", help="Dry-run or apply a protected queue import")
+    pool_import.add_argument("--project", required=True)
+    pool_import.add_argument("--apply", action="store_true")
+    pool_import.add_argument("--actor")
+    output_option(pool_import)
+    pool_recover = pools.add_parser("recover", help="Resume or roll back a durable import intent")
+    pool_recover.add_argument("--project", required=True)
+    pool_recover.add_argument("--action", choices=("resume", "rollback"), required=True)
+    pool_recover.add_argument("--actor", required=True)
+    output_option(pool_recover)
+    pool_rebind = pools.add_parser("rebind", help="Move a project identity to new locators")
+    pool_rebind.add_argument("--project", required=True)
+    pool_rebind.add_argument("--previous-workspace", required=True, type=Path)
+    pool_rebind.add_argument("--previous-queue", required=True, type=Path)
+    pool_rebind.add_argument("--actor", required=True)
+    pool_rebind.add_argument("--reason", required=True)
+    output_option(pool_rebind)
     return root
 
 
@@ -209,6 +235,9 @@ def dispatch(args, allow_legacy=False):
     from flowforge_agents import catalog, import_library
     from flowforge_storage import atomic_json, file_transaction
     from flowforge_sync import reset_task, sync
+
+    if args.command == "pool":
+        return _dispatch_pool(args)
 
     if args.command == "runner":
         from flowforge_runners import get_runner
@@ -350,6 +379,141 @@ def dispatch(args, allow_legacy=False):
         return status(context, args.db), 0, context
     result, code = execute(args, context)
     return result, code, context
+
+
+def _dispatch_pool(args: argparse.Namespace) -> tuple[dict, int, object]:
+    import flowforge_pool_identity as identity
+    import flowforge_pool_migration as migration
+    import flowforge_storage as storage
+    from flowforge_pool import (
+        PoolProjectError,
+        PoolProjectSnapshot,
+        PoolSnapshot,
+        ProductionAcceptanceSource,
+        filter_pool,
+        project_pool,
+    )
+    from flowforge_pool_models import IdentityBinding
+
+    if args.pool_action == "list":
+        if args.project is not None and args.project not in {
+            project["id"] for project in list_projects()
+        }:
+            raise ValueError(f"Unknown project: {args.project}")
+        snapshots = tuple(
+            _pool_project_snapshot(
+                view,
+                PoolProjectError,
+                PoolProjectSnapshot,
+                storage.read_tasks_jsonl,
+            )
+            for view in identity.read_registration_views()
+        )
+        result = project_pool(PoolSnapshot(projects=snapshots), ProductionAcceptanceSource())
+        filtered = filter_pool(result, project=args.project, state=args.state)
+        return _pool_result_json(filtered), 0, None
+
+    context = resolve_context(args.project)
+    if args.pool_action == "import":
+        if args.apply:
+            if not args.actor:
+                raise ValueError("pool import --apply requires --actor")
+            report = migration.apply_import(context, actor=args.actor)
+        else:
+            report = migration.inspect_import(context)
+        return _pool_migration_json(report), 0, context
+
+    if args.pool_action == "recover":
+        report = migration.recover_import(context, action=args.action, actor=args.actor)
+        return _pool_migration_json(report), 0, context
+
+    if args.pool_action == "rebind":
+        current = identity.read_identity(context)
+        if current is None:
+            raise migration.MigrationError(
+                "identity_missing", "project has no platform identity to rebind"
+            )
+        expected = IdentityBinding(
+            context.project_id,
+            current.project_id,
+            current.workspace_id,
+            current.queue_id,
+            identity.canonical(args.previous_workspace),
+            identity.canonical(args.previous_queue),
+        )
+        moved = migration.rebind_identity(
+            context,
+            expected=expected,
+            actor=args.actor,
+            reason=args.reason,
+        )
+        return {"pool_schema_version": 1, "identity": moved.to_json()}, 0, context
+
+    raise ValueError(f"Unknown pool action: {args.pool_action}")
+
+
+def _pool_project_snapshot(view, error_type, snapshot_type, read_tasks):
+    if view.error_reason is not None:
+        return snapshot_type(
+            view.registration,
+            read_errors=(error_type(view.registration, view.error_reason, view.error_detail),),
+        )
+    assert view.context is not None
+    if view.binding is None:
+        return snapshot_type(view.registration)
+    try:
+        rows = tuple(read_tasks(view.context.tasks_file))
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+        return snapshot_type(
+            view.registration,
+            binding=view.binding,
+            read_errors=(error_type(view.registration, "read_error", str(error)),),
+        )
+    return snapshot_type(view.registration, binding=view.binding, rows=rows)
+
+
+def _pool_result_json(result) -> dict:
+    return {
+        "pool_schema_version": 1,
+        "tasks": [
+            {
+                "task_ref": task.task.to_json(),
+                "registration": task.project,
+                "state": task.state,
+                "reasons": [
+                    {
+                        "reason": reason.reason,
+                        "path": [item.to_json() for item in reason.path],
+                        "detail": reason.detail,
+                    }
+                    for reason in task.reasons
+                ],
+                "run_refs": [run_ref.to_json() for run_ref in task.run_refs],
+            }
+            for task in result.tasks
+        ],
+        "project_errors": [
+            {
+                "project": error.project,
+                "reason": error.reason,
+                "detail": error.detail,
+            }
+            for error in result.project_errors
+        ],
+    }
+
+
+def _pool_migration_json(report) -> dict:
+    result = {
+        "pool_schema_version": 1,
+        "state": report.state,
+        "row_count": report.row_count,
+        "attempt_count": report.attempt_count,
+        "reason": report.reason,
+    }
+    if report.manifest_id is not None:
+        result["manifest_id"] = report.manifest_id
+    return result
 
 
 def main(argv=None, allow_legacy=False):

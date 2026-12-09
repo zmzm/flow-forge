@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import flowforge_config as config
@@ -17,6 +17,29 @@ class _RegistrationRecord:
     registration: str
     context: config.RuntimeContext
     binding: IdentityBinding | None
+
+
+@dataclass(frozen=True)
+class RegistrationView:
+    """One registered project's identity metadata for read-only pool inspection."""
+
+    registration: str
+    context: config.RuntimeContext | None
+    binding: IdentityBinding | None = None
+    error_reason: str | None = None
+    error_detail: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.registration, str) or not self.registration:
+            raise ValueError("RegistrationView.registration must be a non-empty string")
+        if self.context is not None and not isinstance(self.context, config.RuntimeContext):
+            raise ValueError("RegistrationView.context must be a RuntimeContext or None")
+        if self.binding is not None and not isinstance(self.binding, IdentityBinding):
+            raise ValueError("RegistrationView.binding must be an IdentityBinding or None")
+        if self.error_reason is not None and not isinstance(self.error_reason, str):
+            raise ValueError("RegistrationView.error_reason must be a string or None")
+        if not isinstance(self.error_detail, str):
+            raise ValueError("RegistrationView.error_detail must be a string")
 
 
 _UUIDBinding = tuple[uuid.UUID, str, object, IdentityBinding]
@@ -100,6 +123,134 @@ def _registered_records(context: config.RuntimeContext) -> list[_RegistrationRec
         binding = read_identity(other)
         records.append(_RegistrationRecord(name, other, binding))
     return records
+
+
+def read_registration_views(root: Path | None = None) -> tuple[RegistrationView, ...]:
+    """Read registrations once without mutating identity or queue state.
+
+    Individual invalid registrations or identities are quarantined as
+    diagnostics instead of failing the whole read-only list.  Known bindings
+    are then checked for locator and UUID ownership conflicts; affected
+    bindings are removed from the healthy set without changing persisted data.
+    """
+
+    config_root = root or config.config_home()
+    views: list[RegistrationView] = []
+    for project in config.list_projects(config_root):
+        name = project["id"]
+        try:
+            context = config.resolve_context(name, root=config_root)
+        except (OSError, ValueError) as error:
+            views.append(
+                RegistrationView(
+                    name,
+                    None,
+                    error_reason="invalid_registration",
+                    error_detail=str(error),
+                )
+            )
+            continue
+        try:
+            binding = read_identity(context)
+        except IdentityConflict as error:
+            views.append(
+                RegistrationView(
+                    name,
+                    context,
+                    error_reason=error.reason,
+                    error_detail=str(error),
+                )
+            )
+            continue
+        views.append(RegistrationView(name, context, binding))
+    return _quarantine_registration_views(tuple(views))
+
+
+def _quarantine_registration_views(
+    views: tuple[RegistrationView, ...],
+) -> tuple[RegistrationView, ...]:
+    result = list(views)
+
+    for index, view in enumerate(result):
+        if view.error_reason is not None or view.binding is None or view.context is None:
+            continue
+        try:
+            _validate_registration(
+                _RegistrationRecord(view.registration, view.context, view.binding)
+            )
+        except IdentityConflict as error:
+            result[index] = _view_with_error(view, error)
+
+    valid: dict[int, IdentityBinding] = {
+        index: view.binding
+        for index, view in enumerate(result)
+        if view.error_reason is None and view.binding is not None
+    }
+    conflicts: dict[int, IdentityConflict] = {}
+    uuid_entries: dict[uuid.UUID, list[tuple[int, str, object, IdentityBinding]]] = {}
+    for index, binding in valid.items():
+        for identifier, kind, locator, owner in (
+            (binding.project_id, "project", binding, binding),
+            (binding.workspace_id, "workspace", _canonical(binding.workspace), binding),
+            (binding.queue_id, "queue", _canonical(binding.queue), binding),
+        ):
+            uuid_entries.setdefault(identifier, []).append((index, kind, locator, owner))
+
+    for _identifier, entries in uuid_entries.items():
+        if len(entries) < 2:
+            continue
+        kinds = {entry[1] for entry in entries}
+        if len(kinds) > 1:
+            conflict = IdentityConflict("uuid_conflict", "UUID is bound to different object kinds")
+        elif kinds == {"project"} and len({entry[3] for entry in entries}) > 1:
+            conflict = IdentityConflict("uuid_conflict", "project UUID is bound to another object")
+        elif kinds == {"workspace"} and len({entry[2] for entry in entries}) > 1:
+            conflict = IdentityConflict(
+                "uuid_conflict", "workspace UUID is bound to another locator"
+            )
+        elif kinds == {"queue"} and len({entry[3] for entry in entries}) > 1:
+            conflict = IdentityConflict("uuid_conflict", "queue UUID is bound to another object")
+        else:
+            continue
+        for index, _, _, _ in entries:
+            conflicts[index] = conflict
+
+    for index in conflicts:
+        valid.pop(index, None)
+
+    workspace_ids: dict[Path, uuid.UUID] = {}
+    queue_owners: dict[Path, IdentityBinding] = {}
+    for index in sorted(valid):
+        binding = valid[index]
+        workspace = _canonical(binding.workspace)
+        queue = _canonical(binding.queue)
+        previous_workspace_id = workspace_ids.get(workspace)
+        if previous_workspace_id is not None and previous_workspace_id != binding.workspace_id:
+            conflicts[index] = IdentityConflict(
+                "binding_conflict", "workspace already has a different UUID"
+            )
+            continue
+        workspace_ids[workspace] = binding.workspace_id
+        previous_owner = queue_owners.get(queue)
+        if previous_owner is not None and previous_owner != binding:
+            conflicts[index] = IdentityConflict("binding_conflict", "queue already has one owner")
+            continue
+        queue_owners[queue] = binding
+
+    for index, conflict in conflicts.items():
+        view = result[index]
+        if view.error_reason is None:
+            result[index] = _view_with_error(view, conflict)
+    return tuple(result)
+
+
+def _view_with_error(view: RegistrationView, error: IdentityConflict) -> RegistrationView:
+    return replace(
+        view,
+        binding=None,
+        error_reason=error.reason,
+        error_detail=str(error),
+    )
 
 
 def _canonical(path: Path) -> Path:
