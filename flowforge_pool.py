@@ -8,8 +8,9 @@ before ``filter_pool`` narrows the already-computed result.
 
 from __future__ import annotations
 
+import heapq
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, Protocol
 from uuid import UUID
 
@@ -24,7 +25,13 @@ AcceptanceState = Literal["accepted", "unaccepted", "unavailable"]
 _POOL_STATES = frozenset({"pending", "ready", "review", "blocked", "running", "done"})
 _ACCEPTANCE_STATES = frozenset({"accepted", "unaccepted", "unavailable"})
 _RUNNING_PHASES = frozenset({"prepared", "active"})
-_TERMINAL_STATUSES = frozenset({"done", "failed"})
+_NATIVE_FAILURES = frozenset({"failed", "cancelled", "timed_out"})
+
+
+class _PoolRowError(ValueError):
+    def __init__(self, reason: str, message: str):
+        self.reason = reason
+        super().__init__(message)
 
 
 def _digest(value: object, label: str) -> str:
@@ -68,52 +75,8 @@ class PoolProjectError:
 
 
 @dataclass(frozen=True)
-class PoolProjectSnapshot:
-    """One registered project's atomic queue snapshot.
-
-    ``rows`` is the queue as read by storage, and ``read_errors`` records an
-    explicit failure to read that project.  A missing binding means the project
-    is not imported and none of its legacy rows are addressable pool targets.
-    """
-
-    project: str
-    binding: models.IdentityBinding | None = None
-    rows: tuple[dict[str, object], ...] = ()
-    read_errors: tuple[PoolProjectError, ...] = ()
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.project, str) or not self.project:
-            raise ValueError("PoolProjectSnapshot.project must be a non-empty string")
-        if self.binding is not None and not isinstance(self.binding, models.IdentityBinding):
-            raise ValueError("PoolProjectSnapshot.binding must be an IdentityBinding or None")
-        if not isinstance(self.rows, tuple) or not all(isinstance(row, dict) for row in self.rows):
-            raise ValueError("PoolProjectSnapshot.rows must be a tuple of row dicts")
-        if not isinstance(self.read_errors, tuple) or not all(
-            isinstance(error, PoolProjectError) for error in self.read_errors
-        ):
-            raise ValueError("PoolProjectSnapshot.read_errors must be typed PoolProjectErrors")
-
-
-@dataclass(frozen=True)
-class PoolSnapshot:
-    projects: tuple[PoolProjectSnapshot, ...] = ()
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.projects, tuple) or not all(
-            isinstance(project, PoolProjectSnapshot) for project in self.projects
-        ):
-            raise ValueError("PoolSnapshot.projects must be typed PoolProjectSnapshots")
-
-
-@dataclass(frozen=True)
 class ReadinessEvidence:
-    """Explicit, externally verified preflight inputs for the future dispatcher.
-
-    FP-02 requires accepted scope/criteria/profile and a valid preflight before a
-    task can be Ready.  Until the owners of those records are connected, the
-    projection accepts only an explicit fixture-shaped input; absent input is
-    pending rather than synthetic readiness.
-    """
+    """Explicit, externally verified readiness inputs for the future dispatcher."""
 
     scope_digest: str
     criteria_digest: str
@@ -127,30 +90,86 @@ class ReadinessEvidence:
         if self.preflight != "valid":
             raise ValueError("ReadinessEvidence.preflight must be 'valid'")
 
-    @classmethod
-    def from_row(cls, row: dict[str, object]) -> ReadinessEvidence | None:
-        value = row.get("platform_readiness")
-        if value is None:
-            value = row.get("platform_ready_inputs")
-        if value is None:
-            keys = {"scope_digest", "criteria_digest", "profile_digest", "preflight"}
-            if keys <= set(row):
-                value = {key: row[key] for key in keys}
-        if value is None:
-            return None
-        if not isinstance(value, dict) or set(value) != {
-            "scope_digest",
-            "criteria_digest",
-            "profile_digest",
-            "preflight",
-        }:
-            raise ValueError("platform_readiness fields must be exactly the readiness inputs")
-        return cls(
-            _digest(value["scope_digest"], "platform_readiness.scope_digest"),
-            _digest(value["criteria_digest"], "platform_readiness.criteria_digest"),
-            _digest(value["profile_digest"], "platform_readiness.profile_digest"),
-            str(value["preflight"]),
-        )
+
+@dataclass(frozen=True)
+class NativeResultEvidence:
+    """A verified current native result digest for one bound RunRef."""
+
+    run_ref: models.RunRef
+    result_digest: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.run_ref, models.RunRef):
+            raise ValueError("NativeResultEvidence.run_ref must be a RunRef")
+        _digest(self.result_digest, "NativeResultEvidence.result_digest")
+
+
+@dataclass(frozen=True)
+class PoolTaskInput:
+    """Explicit verified projection inputs for one scoped task.
+
+    Readiness and current result digests are never inferred from queue row extras.
+    """
+
+    task: models.TaskRef
+    readiness: ReadinessEvidence | None = None
+    results: tuple[NativeResultEvidence, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.task, models.TaskRef):
+            raise ValueError("PoolTaskInput.task must be a TaskRef")
+        if self.readiness is not None and not isinstance(self.readiness, ReadinessEvidence):
+            raise ValueError("PoolTaskInput.readiness must be ReadinessEvidence or None")
+        if not isinstance(self.results, tuple) or not all(
+            isinstance(result, NativeResultEvidence) for result in self.results
+        ):
+            raise ValueError("PoolTaskInput.results must be typed NativeResultEvidence")
+        if any(result.run_ref.task != self.task for result in self.results):
+            raise ValueError("PoolTaskInput.results must belong to the same TaskRef")
+
+
+@dataclass(frozen=True)
+class PoolProjectSnapshot:
+    """One registered project's atomic queue snapshot.
+
+    ``rows`` is the queue as read by storage, and ``read_errors`` records an
+    explicit failure to read that project.  A missing binding means the project
+    is not imported and none of its legacy rows are addressable pool targets.
+    ``inputs`` contains explicitly verified readiness/current-result inputs.
+    """
+
+    project: str
+    binding: models.IdentityBinding | None = None
+    rows: tuple[dict[str, object], ...] = ()
+    read_errors: tuple[PoolProjectError, ...] = ()
+    inputs: tuple[PoolTaskInput, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.project, str) or not self.project:
+            raise ValueError("PoolProjectSnapshot.project must be a non-empty string")
+        if self.binding is not None and not isinstance(self.binding, models.IdentityBinding):
+            raise ValueError("PoolProjectSnapshot.binding must be an IdentityBinding or None")
+        if not isinstance(self.rows, tuple) or not all(isinstance(row, dict) for row in self.rows):
+            raise ValueError("PoolProjectSnapshot.rows must be a tuple of row dicts")
+        if not isinstance(self.read_errors, tuple) or not all(
+            isinstance(error, PoolProjectError) for error in self.read_errors
+        ):
+            raise ValueError("PoolProjectSnapshot.read_errors must be typed PoolProjectErrors")
+        if not isinstance(self.inputs, tuple) or not all(
+            isinstance(item, PoolTaskInput) for item in self.inputs
+        ):
+            raise ValueError("PoolProjectSnapshot.inputs must be typed PoolTaskInputs")
+
+
+@dataclass(frozen=True)
+class PoolSnapshot:
+    projects: tuple[PoolProjectSnapshot, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.projects, tuple) or not all(
+            isinstance(project, PoolProjectSnapshot) for project in self.projects
+        ):
+            raise ValueError("PoolSnapshot.projects must be typed PoolProjectSnapshots")
 
 
 @dataclass(frozen=True)
@@ -217,6 +236,28 @@ class PoolResult:
 
 
 @dataclass(frozen=True)
+class DependencyEvidence:
+    """Captured dependency proof: run identity plus verified result digest/revision."""
+
+    run_ref: models.RunRef
+    result_digest: str
+    task_revision: int
+    criteria_digest: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.run_ref, models.RunRef):
+            raise ValueError("DependencyEvidence.run_ref must be a RunRef")
+        _digest(self.result_digest, "DependencyEvidence.result_digest")
+        if (
+            isinstance(self.task_revision, bool)
+            or not isinstance(self.task_revision, int)
+            or self.task_revision < 1
+        ):
+            raise ValueError("DependencyEvidence.task_revision must be >= 1")
+        _digest(self.criteria_digest, "DependencyEvidence.criteria_digest")
+
+
+@dataclass(frozen=True)
 class AcceptanceLookup:
     state: AcceptanceState
     run_ref: models.RunRef | None = None
@@ -224,7 +265,7 @@ class AcceptanceLookup:
     criteria_digest: str | None = None
     evidence_digest: str | None = None
     decision_reference: str | None = None
-    dependency_evidence: tuple[models.RunRef, ...] = ()
+    dependency_evidence: tuple[DependencyEvidence, ...] = ()
     reason: str | None = None
 
     def __post_init__(self) -> None:
@@ -244,9 +285,9 @@ class AcceptanceLookup:
             if not isinstance(self.decision_reference, str) or not self.decision_reference:
                 raise ValueError("accepted lookup requires a decision_reference")
             if not isinstance(self.dependency_evidence, tuple) or not all(
-                isinstance(run_ref, models.RunRef) for run_ref in self.dependency_evidence
+                isinstance(item, DependencyEvidence) for item in self.dependency_evidence
             ):
-                raise ValueError("accepted lookup dependency_evidence must be typed RunRefs")
+                raise ValueError("accepted lookup dependency_evidence must be typed")
             if self.reason is not None:
                 raise ValueError("accepted lookup cannot carry a reason")
             return
@@ -268,7 +309,7 @@ class AcceptanceLookup:
         criteria_digest: str,
         evidence_digest: str,
         decision_reference: str,
-        dependency_evidence: tuple[models.RunRef, ...] = (),
+        dependency_evidence: tuple[DependencyEvidence, ...] = (),
     ) -> AcceptanceLookup:
         return cls(
             "accepted",
@@ -309,12 +350,16 @@ class _Node:
     policy: migration.TaskPolicy | None = None
     source_missing: bool = False
     running: bool = False
-    terminal: bool = False
+    successful_terminal: bool = False
+    legacy_success: bool = False
+    terminal_failure: str | None = None
     run_refs: tuple[models.RunRef, ...] = ()
+    successful_run_refs: frozenset[models.RunRef] = frozenset()
+    result_digests: dict[models.RunRef, str] = field(default_factory=dict)
     readiness: ReadinessEvidence | None = None
     invalid_reason: str | None = None
     dependencies_satisfied: bool = True
-    dependency_run_refs: tuple[models.RunRef | None, ...] = ()
+    dependency_evidence: tuple[DependencyEvidence | None, ...] = ()
     state: PoolState = "pending"
     reasons: tuple[PoolReason, ...] = ()
     accepted_run_ref: models.RunRef | None = None
@@ -366,32 +411,43 @@ def _parse_row(
 ) -> _Node | None:
     local_id = row.get("id")
     if not isinstance(local_id, str) or not local_id:
-        raise ValueError("invalid_platform_policy: task id is missing")
+        raise _PoolRowError("invalid_platform_policy", "task id is missing")
+
+    platform_version = row.get("platform_schema_version")
+    if platform_version is not None and (
+        type(platform_version) is not int or platform_version != 1
+    ):
+        raise _PoolRowError("unsupported_schema", "platform_schema_version must be 1")
+    raw_policy = row.get("platform_policy")
+    if isinstance(raw_policy, dict):
+        policy_version = raw_policy.get("schema_version")
+        if policy_version is not None and (type(policy_version) is not int or policy_version != 1):
+            raise _PoolRowError("unsupported_schema", "platform_policy schema_version must be 1")
+
     try:
         decoded = runner_config.decode_task_platform_policy(row)
     except ValueError as error:
-        raise ValueError(f"invalid_platform_policy: {error}") from error
+        raise _PoolRowError("invalid_platform_policy", str(error)) from error
+
     has_ref = "platform_task_ref" in row
     has_version = "platform_schema_version" in row
     has_pool = decoded.pool is not None
     if not (has_ref or has_version or has_pool):
         return None
     if not (has_ref and has_version and has_pool):
-        raise ValueError("invalid_platform_policy: incomplete pool row")
-    version = row.get("platform_schema_version")
-    if type(version) is not int or version != 1:
-        raise ValueError("unsupported_schema: platform_schema_version must be 1")
+        raise _PoolRowError("invalid_platform_policy", "incomplete pool row")
+
     try:
         task_ref = models.TaskRef.from_json(row["platform_task_ref"])
     except ValueError as error:
-        raise ValueError(f"invalid_platform_policy: {error}") from error
+        raise _PoolRowError("invalid_platform_policy", str(error)) from error
     expected = binding.task_ref(local_id)
     if task_ref != expected:
-        raise ValueError("invalid_platform_policy: platform_task_ref does not match identity")
+        raise _PoolRowError("invalid_platform_policy", "platform_task_ref does not match identity")
     try:
         policy = migration.TaskPolicy.from_json(decoded.pool)
     except ValueError as error:
-        raise ValueError(f"invalid_platform_policy: {error}") from error
+        raise _PoolRowError("invalid_platform_policy", str(error)) from error
 
     source_missing = row.get("source_missing") is True
     if source_missing:
@@ -405,36 +461,37 @@ def _parse_row(
 
     history = row.get("history", [])
     if not isinstance(history, list):
-        raise ValueError("invalid_history: task history must be a list")
+        raise _PoolRowError("invalid_history", "task history must be a list")
     run_refs: list[models.RunRef] = []
     running = False
-    terminal = False
     reconciliation = False
-    typed_seen = False
+    typed_terminal = False
+    terminal_outcome: object = None
+    terminal_run_ref: models.RunRef | None = None
+
     for entry in history:
         if not isinstance(entry, dict):
-            raise ValueError("invalid_history: task history entries must be objects")
+            raise _PoolRowError("invalid_history", "task history entries must be objects")
         typed = entry.get("runner_schema_version") == 1
         if typed:
-            typed_seen = True
             phase = entry.get("phase")
             if phase == "terminal":
-                terminal = True
+                typed_terminal = True
+                terminal_outcome = entry.get("outcome")
+                terminal_run_ref = None
             elif phase in _RUNNING_PHASES:
                 running = True
             elif phase == "blocked":
                 reconciliation = True
         try:
-            run_ref = attempts.platform_run_ref(entry, task_ref)
+            entry_run_ref = attempts.platform_run_ref(entry, task_ref)
         except ValueError as error:
-            raise ValueError(f"invalid_history: {error}") from error
-        if run_ref is not None:
-            run_refs.append(run_ref)
+            raise _PoolRowError("invalid_history", str(error)) from error
+        if entry_run_ref is not None:
+            run_refs.append(entry_run_ref)
+            if typed and entry.get("phase") == "terminal":
+                terminal_run_ref = entry_run_ref
 
-    if row.get("status") == "running" and not typed_seen:
-        running = True
-    if row.get("status") in _TERMINAL_STATUSES and not typed_seen:
-        terminal = True
     if reconciliation:
         return _Node(
             task_ref,
@@ -444,27 +501,49 @@ def _parse_row(
             invalid_reason="reconciliation_required",
         )
 
-    readiness = None
-    try:
-        readiness = ReadinessEvidence.from_row(row)
-    except ValueError:
-        return _Node(
-            task_ref,
-            project_name,
-            policy=policy,
-            run_refs=_sorted_run_refs(run_refs),
-            invalid_reason="invalid_readiness",
-        )
+    successful_run_refs: set[models.RunRef] = set()
+    successful_terminal = False
+    legacy_success = False
+    terminal_failure: str | None = None
+
+    if typed_terminal:
+        if terminal_outcome == "succeeded":
+            successful_terminal = True
+            if terminal_run_ref is not None:
+                successful_run_refs.add(terminal_run_ref)
+        elif terminal_outcome in _NATIVE_FAILURES:
+            terminal_failure = f"native_{terminal_outcome}"
+        else:
+            terminal_failure = "native_unknown"
+    elif row.get("status") == "running":
+        running = True
+    elif row.get("status") == "done":
+        legacy_success = True
+    elif row.get("status") == "failed":
+        terminal_failure = "legacy_failed"
 
     return _Node(
         task_ref,
         project_name,
         policy=policy,
         running=running,
-        terminal=terminal,
+        successful_terminal=successful_terminal,
+        legacy_success=legacy_success,
+        terminal_failure=terminal_failure,
         run_refs=_sorted_run_refs(run_refs),
-        readiness=readiness,
+        successful_run_refs=frozenset(successful_run_refs),
     )
+
+
+def _apply_inputs(node: _Node, input_value: PoolTaskInput | None) -> None:
+    if input_value is None:
+        return
+    node.readiness = input_value.readiness
+    for result in input_value.results:
+        if result.run_ref not in node.run_refs:
+            node.invalid_reason = "result_run_not_in_snapshot"
+            return
+        node.result_digests[result.run_ref] = result.result_digest
 
 
 def _project_meta(snapshot: PoolProjectSnapshot) -> _ProjectMeta:
@@ -484,42 +563,6 @@ def _target_unavailable(task: models.TaskRef, metas: tuple[_ProjectMeta, ...]) -
         ):
             return meta.unavailable
     return False
-
-
-def _dependency_problem(
-    node: _Node,
-    dependency: models.Dependency,
-    nodes: dict[models.TaskRef, _Node],
-    metas: tuple[_ProjectMeta, ...],
-    acceptance: AcceptanceSource,
-    acceptance_cache: dict[tuple[object, ...], AcceptanceLookup],
-) -> tuple[PoolReason | None, models.RunRef | None]:
-    target = dependency.target
-    if target == node.task:
-        return PoolReason("self_edge", (node.task, target)), None
-    target_node = nodes.get(target)
-    if target_node is None:
-        reason = "unavailable" if _target_unavailable(target, metas) else "missing"
-        return PoolReason(reason, (node.task, target)), None
-    if target_node.invalid_reason is not None:
-        return PoolReason(target_node.invalid_reason, (node.task, target)), None
-    if target_node.reasons and target_node.reasons[0].reason == "cycle":
-        return PoolReason("cycle", (node.task,) + target_node.reasons[0].path), None
-    if target_node.state == "running":
-        return PoolReason("dependency_running", (node.task, target)), None
-    if not target_node.dependencies_satisfied:
-        target_path = target_node.reasons[0].path if target_node.reasons else (target,)
-        return PoolReason("dependency_unaccepted", (node.task,) + target_path), None
-    lookup = _acceptance_lookup(acceptance, target, dependency.selector, acceptance_cache)
-    accepted_run_ref, issue = _accepted_run_ref(
-        lookup,
-        target_node,
-        dependency.selector,
-        tuple(run_ref for run_ref in target_node.dependency_run_refs if run_ref is not None),
-    )
-    if issue is not None:
-        return PoolReason(issue, (node.task, target)), None
-    return None, accepted_run_ref
 
 
 def _acceptance_lookup(
@@ -545,12 +588,12 @@ def _acceptance_lookup(
     return lookup
 
 
-def _accepted_run_ref(
+def _accepted_evidence(
     lookup: AcceptanceLookup,
     node: _Node,
     selector: models.DependencySelector,
-    expected_dependency_evidence: tuple[models.RunRef, ...],
-) -> tuple[models.RunRef | None, str | None]:
+    expected_dependency_evidence: tuple[DependencyEvidence, ...],
+) -> tuple[DependencyEvidence | None, str | None]:
     if not isinstance(lookup, AcceptanceLookup):
         return None, "invalid_acceptance"
     if lookup.state == "unavailable":
@@ -559,23 +602,87 @@ def _accepted_run_ref(
         return None, "dependency_unaccepted"
     if lookup.run_ref is None or lookup.task_revision is None:
         return None, "invalid_acceptance"
+    assert lookup.criteria_digest is not None
+    assert lookup.evidence_digest is not None
     assert node.policy is not None
     if lookup.run_ref.task != node.task:
         return None, "run_ref_mismatch"
     if lookup.run_ref not in node.run_refs:
         return None, "run_ref_missing"
+    if lookup.run_ref not in node.successful_run_refs:
+        return None, "run_ref_not_successful"
+    if lookup.run_ref not in node.result_digests:
+        return None, "result_digest_missing"
+    if lookup.evidence_digest != node.result_digests[lookup.run_ref]:
+        return None, "result_digest_mismatch"
     if lookup.task_revision != node.policy.revision:
         return None, "revision_mismatch"
-    if selector.mode == "exact" and lookup.criteria_digest != selector.criteria_digest:
-        return None, "criteria_mismatch"
+    if selector.mode == "exact":
+        if lookup.task_revision != selector.task_revision:
+            return None, "revision_mismatch"
+        if lookup.criteria_digest != selector.criteria_digest:
+            return None, "criteria_mismatch"
     if set(lookup.dependency_evidence) != set(expected_dependency_evidence):
         return None, "dependency_evidence_mismatch"
-    return lookup.run_ref, None
+    return (
+        DependencyEvidence(
+            run_ref=lookup.run_ref,
+            result_digest=lookup.evidence_digest,
+            task_revision=lookup.task_revision,
+            criteria_digest=lookup.criteria_digest,
+        ),
+        None,
+    )
+
+
+def _dependency_problem(
+    node: _Node,
+    dependency: models.Dependency,
+    nodes: dict[models.TaskRef, _Node],
+    metas: tuple[_ProjectMeta, ...],
+    acceptance: AcceptanceSource,
+    acceptance_cache: dict[tuple[object, ...], AcceptanceLookup],
+) -> tuple[PoolReason | None, DependencyEvidence | None]:
+    target = dependency.target
+    if target == node.task:
+        return PoolReason("self_edge", (node.task, target)), None
+    target_node = nodes.get(target)
+    if target_node is None:
+        reason = "unavailable" if _target_unavailable(target, metas) else "missing"
+        return PoolReason(reason, (node.task, target)), None
+    if target_node.invalid_reason is not None:
+        return PoolReason(target_node.invalid_reason, (node.task, target)), None
+    if target_node.reasons and target_node.reasons[0].reason == "cycle":
+        return PoolReason("cycle", (node.task,) + target_node.reasons[0].path), None
+    if target_node.state == "running":
+        return PoolReason("dependency_running", (node.task, target)), None
+    if not target_node.dependencies_satisfied:
+        target_path = target_node.reasons[0].path if target_node.reasons else (target,)
+        return PoolReason("dependency_unaccepted", (node.task,) + target_path), None
+    lookup = _acceptance_lookup(acceptance, target, dependency.selector, acceptance_cache)
+    evidence, issue = _accepted_evidence(
+        lookup,
+        target_node,
+        dependency.selector,
+        tuple(item for item in target_node.dependency_evidence if item is not None),
+    )
+    if issue is not None:
+        return PoolReason(issue, (node.task, target)), None
+    return None, evidence
+
+
+def _local_acceptance_reason(issue: str) -> str:
+    if issue == "dependency_unaccepted":
+        return "acceptance_unaccepted"
+    if issue == "dependency_evidence_unavailable":
+        return "acceptance_evidence_unavailable"
+    return issue
 
 
 def _find_cycle_from(
     start: models.TaskRef,
     edges: dict[models.TaskRef, tuple[models.TaskRef, ...]],
+    allowed: frozenset[models.TaskRef],
 ) -> tuple[models.TaskRef, ...] | None:
     state: dict[models.TaskRef, int] = {}
     path: list[models.TaskRef] = []
@@ -599,6 +706,8 @@ def _find_cycle_from(
             continue
         stack[-1] = (node, index + 1)
         child = targets[index]
+        if child not in allowed:
+            continue
         child_state = state.get(child, 0)
         if child_state == 1:
             cycle_index = path.index(child)
@@ -608,44 +717,62 @@ def _find_cycle_from(
     return None
 
 
-def _path_to_cycle(
-    start: models.TaskRef,
+def _iterative_finish_order(
+    nodes: set[models.TaskRef],
     edges: dict[models.TaskRef, tuple[models.TaskRef, ...]],
-    cycle_nodes: set[models.TaskRef],
-    cycle_paths: dict[models.TaskRef, tuple[models.TaskRef, ...]],
-) -> tuple[models.TaskRef, ...]:
-    if start in cycle_nodes:
-        return cycle_paths[start]
-    queue = deque([start])
-    parent: dict[models.TaskRef, models.TaskRef | None] = {start: None}
-    while queue:
-        node = queue.popleft()
-        for child in edges.get(node, ()):
-            if child in parent:
-                continue
-            parent[child] = node
-            if child in cycle_nodes:
-                path = [child]
-                cursor: models.TaskRef | None = node
-                while cursor is not None:
-                    path.append(cursor)
-                    if cursor == start:
-                        break
-                    cursor = parent.get(cursor)
-                path.reverse()
-                cycle_path = cycle_paths[child]
-                if cycle_path and cycle_path[0] == child:
-                    return tuple(path[:-1] + list(cycle_path))
-                return tuple(path)
-            queue.append(child)
-    return (start,)
+) -> list[models.TaskRef]:
+    visited: set[models.TaskRef] = set()
+    order: list[models.TaskRef] = []
+    for start in sorted(nodes, key=_task_key):
+        if start in visited:
+            continue
+        visited.add(start)
+        stack: list[tuple[models.TaskRef, int]] = [(start, 0)]
+        while stack:
+            node, index = stack[-1]
+            targets = edges.get(node, ())
+            if index < len(targets):
+                stack[-1] = (node, index + 1)
+                child = targets[index]
+                if child not in visited:
+                    visited.add(child)
+                    stack.append((child, 0))
+            else:
+                order.append(node)
+                stack.pop()
+    return order
+
+
+def _strongly_connected_components(
+    nodes: set[models.TaskRef],
+    edges: dict[models.TaskRef, tuple[models.TaskRef, ...]],
+    reverse_edges: dict[models.TaskRef, tuple[models.TaskRef, ...]],
+) -> list[list[models.TaskRef]]:
+    order = _iterative_finish_order(nodes, edges)
+    visited: set[models.TaskRef] = set()
+    components: list[list[models.TaskRef]] = []
+    for start in reversed(order):
+        if start in visited:
+            continue
+        visited.add(start)
+        component: list[models.TaskRef] = []
+        stack = [start]
+        while stack:
+            node = stack.pop()
+            component.append(node)
+            for predecessor in reverse_edges.get(node, ()):
+                if predecessor not in visited:
+                    visited.add(predecessor)
+                    stack.append(predecessor)
+        components.append(component)
+    return components
 
 
 def _compute_node_state(
     node: _Node,
     acceptance: AcceptanceSource,
     dependency_problems: list[PoolReason | None],
-    expected_dependency_evidence: tuple[models.RunRef, ...],
+    expected_dependency_evidence: tuple[DependencyEvidence, ...],
     acceptance_cache: dict[tuple[object, ...], AcceptanceLookup],
 ) -> None:
     if node.invalid_reason is not None:
@@ -656,30 +783,43 @@ def _compute_node_state(
         node.state = "running"
         node.reasons = (PoolReason("running", (node.task,)),)
         return
+    if node.terminal_failure is not None:
+        node.state = "blocked"
+        node.reasons = (PoolReason(node.terminal_failure, (node.task,)),)
+        return
     problems = [problem for problem in dependency_problems if problem is not None]
     if problems:
         node.state = "blocked"
         node.reasons = _sorted_reasons(problems)
         return
-    if node.terminal:
+    if node.legacy_success:
+        node.state = "review"
+        node.reasons = (PoolReason("legacy_evidence_missing", (node.task,)),)
+        return
+    if node.successful_terminal:
         lookup = _acceptance_lookup(
             acceptance,
             node.task,
             models.DependencySelector("latest_accepted"),
             acceptance_cache,
         )
-        accepted_run_ref, _ = _accepted_run_ref(
+        evidence, issue = _accepted_evidence(
             lookup,
             node,
             models.DependencySelector("latest_accepted"),
             expected_dependency_evidence,
         )
-        if accepted_run_ref is not None:
-            node.accepted_run_ref = accepted_run_ref
+        if evidence is not None:
+            node.accepted_run_ref = evidence.run_ref
             node.state = "done"
         else:
             node.state = "review"
-            node.reasons = (PoolReason("legacy_evidence_missing", (node.task,)),)
+            node.reasons = (
+                PoolReason(
+                    _local_acceptance_reason(issue or "invalid_acceptance"),
+                    (node.task,),
+                ),
+            )
         return
     if node.readiness is not None:
         node.state = "ready"
@@ -701,7 +841,18 @@ def project_pool(snapshot: PoolSnapshot, acceptance: AcceptanceSource) -> PoolRe
     nodes: dict[models.TaskRef, _Node] = {}
     metas: list[_ProjectMeta] = []
     acceptance_cache: dict[tuple[object, ...], AcceptanceLookup] = {}
+    inputs_by_task: dict[models.TaskRef, PoolTaskInput] = {}
     seen_projects: set[str] = set()
+
+    for project_snapshot in snapshot.projects:
+        for input_value in project_snapshot.inputs:
+            existing = inputs_by_task.get(input_value.task)
+            if existing is not None and existing != input_value:
+                errors_by_key[(project_snapshot.project, "duplicate_input")] = PoolProjectError(
+                    project_snapshot.project, "duplicate_input", "conflicting task inputs"
+                )
+            else:
+                inputs_by_task[input_value.task] = input_value
 
     for project_snapshot in snapshot.projects:
         name = project_snapshot.project
@@ -724,23 +875,28 @@ def project_pool(snapshot: PoolSnapshot, acceptance: AcceptanceSource) -> PoolRe
             continue
 
         invalid_rows = False
+        unsupported_schema = False
         for row in project_snapshot.rows:
             try:
                 node = _parse_row(name, project_snapshot.binding, row)
-            except ValueError as error:
-                reason = (
-                    "unsupported_schema"
-                    if "unsupported_schema" in str(error)
-                    else ("invalid_platform_policy")
-                )
+            except _PoolRowError as error:
+                reason = error.reason
+                unsupported_schema = unsupported_schema or reason == "unsupported_schema"
+                node = _invalid_row_node(name, project_snapshot.binding, row, reason)
+                invalid_rows = True
+            except ValueError:
+                reason = "invalid_platform_policy"
                 node = _invalid_row_node(name, project_snapshot.binding, row, reason)
                 invalid_rows = True
             if node is None:
                 continue
+            if node.invalid_reason is None:
+                _apply_inputs(node, inputs_by_task.get(node.task))
             nodes[node.task] = node
         if invalid_rows:
-            errors_by_key[(name, "invalid_queue")] = PoolProjectError(
-                name, "invalid_queue", "one or more platform rows are malformed"
+            reason = "unsupported_schema" if unsupported_schema else "invalid_queue"
+            errors_by_key[(name, reason)] = PoolProjectError(
+                name, reason, "one or more platform rows are malformed"
             )
 
     project_errors = tuple(
@@ -767,27 +923,50 @@ def project_pool(snapshot: PoolSnapshot, acceptance: AcceptanceSource) -> PoolRe
         if any(dependency.target == task for dependency in node.policy.dependencies):
             self_nodes.add(task)
 
-    cycle_nodes: set[models.TaskRef] = set()
-    cycle_paths: dict[models.TaskRef, tuple[models.TaskRef, ...]] = {}
-    for task in sorted(valid_tasks, key=_task_key):
-        if task in self_nodes or task in cycle_nodes:
-            continue
-        cycle_path = _find_cycle_from(task, valid_edges)
-        if cycle_path is not None:
-            for ref in cycle_path:
-                if ref in valid_tasks and ref not in cycle_nodes:
-                    cycle_nodes.add(ref)
-                    cycle_paths[ref] = cycle_path
-
-    reverse_edges: dict[models.TaskRef, list[models.TaskRef]] = {}
+    reverse_edges: dict[models.TaskRef, tuple[models.TaskRef, ...]] = {}
+    reverse_lists: dict[models.TaskRef, list[models.TaskRef]] = {}
     for edge_task, edge_targets in valid_edges.items():
         for edge_target in edge_targets:
-            reverse_edges.setdefault(edge_target, []).append(edge_task)
+            reverse_lists.setdefault(edge_target, []).append(edge_task)
+    for target, sources in reverse_lists.items():
+        reverse_edges[target] = tuple(sorted(sources, key=_task_key))
+
+    components = _strongly_connected_components(
+        set(valid_tasks),
+        valid_edges,
+        reverse_edges,
+    )
+    cycle_nodes: set[models.TaskRef] = set()
+    cycle_route: dict[models.TaskRef, tuple[models.TaskRef, ...]] = {}
+    for component in components:
+        if len(component) < 2:
+            continue
+        component_set = frozenset(component)
+        start = min(component, key=_task_key)
+        witness = _find_cycle_from(start, valid_edges, component_set)
+        if witness is None:
+            continue
+        witness_members = witness[:-1]
+        seeds: list[models.TaskRef] = []
+        for offset, member in enumerate(witness_members):
+            cycle_route[member] = witness[offset:-1] + witness[: offset + 1]
+            seeds.append(member)
+        queue = deque(sorted(seeds, key=_task_key))
+        while queue:
+            target = queue.popleft()
+            for predecessor in reverse_edges.get(target, ()):
+                if predecessor not in component_set or predecessor in cycle_route:
+                    continue
+                cycle_route[predecessor] = (predecessor,) + cycle_route[target]
+                queue.append(predecessor)
+        for task in component:
+            cycle_nodes.add(task)
+            cycle_route.setdefault(task, (task,))
     downstream_nodes: set[models.TaskRef] = set()
-    stack = sorted(cycle_nodes, key=_task_key)
-    while stack:
-        parent = stack.pop()
-        for predecessor in reverse_edges.get(parent, ()):
+    queue = deque(sorted(cycle_nodes, key=_task_key))
+    while queue:
+        target = queue.popleft()
+        for predecessor in reverse_edges.get(target, ()):
             if (
                 predecessor in cycle_nodes
                 or predecessor in downstream_nodes
@@ -795,20 +974,18 @@ def project_pool(snapshot: PoolSnapshot, acceptance: AcceptanceSource) -> PoolRe
             ):
                 continue
             downstream_nodes.add(predecessor)
-            stack.append(predecessor)
+            cycle_route[predecessor] = (predecessor,) + cycle_route[target]
+            queue.append(predecessor)
 
     excluded = cycle_nodes | downstream_nodes
     for task in cycle_nodes:
         node = valid_tasks[task]
         node.state = "blocked"
-        path = cycle_paths.get(task, (task,))
-        node.reasons = (PoolReason("cycle", path),)
+        node.reasons = (PoolReason("cycle", cycle_route[task]),)
     for task in downstream_nodes:
         node = valid_tasks[task]
         node.state = "blocked"
-        node.reasons = (
-            PoolReason("cycle", _path_to_cycle(task, valid_edges, cycle_nodes, cycle_paths)),
-        )
+        node.reasons = (PoolReason("cycle", cycle_route[task]),)
 
     for task, node in nodes.items():
         if node.invalid_reason is not None:
@@ -824,15 +1001,18 @@ def project_pool(snapshot: PoolSnapshot, acceptance: AcceptanceSource) -> PoolRe
             if dependency.target in remaining and dependency.target != task:
                 indegree[task] += 1
 
-    available = sorted((task for task, degree in indegree.items() if degree == 0), key=_task_key)
+    available: list[tuple[tuple[str, str, str, str], models.TaskRef]] = [
+        (_task_key(task), task) for task, degree in indegree.items() if degree == 0
+    ]
+    heapq.heapify(available)
     while available:
-        task = available.pop(0)
+        _, task = heapq.heappop(available)
         node = valid_tasks[task]
         problems: list[PoolReason | None] = []
-        accepted_dependency_run_refs: list[models.RunRef | None] = []
+        dependency_evidence: list[DependencyEvidence | None] = []
         assert node.policy is not None
         for dependency in node.policy.dependencies:
-            problem, run_ref = _dependency_problem(
+            problem, evidence = _dependency_problem(
                 node,
                 dependency,
                 nodes,
@@ -841,15 +1021,10 @@ def project_pool(snapshot: PoolSnapshot, acceptance: AcceptanceSource) -> PoolRe
                 acceptance_cache,
             )
             problems.append(problem)
-            if problem is None:
-                accepted_dependency_run_refs.append(run_ref)
-            else:
-                accepted_dependency_run_refs.append(None)
-        node.dependency_run_refs = tuple(accepted_dependency_run_refs)
+            dependency_evidence.append(evidence)
+        node.dependency_evidence = tuple(dependency_evidence)
         node.dependencies_satisfied = all(problem is None for problem in problems)
-        expected_evidence = tuple(
-            run_ref for run_ref in accepted_dependency_run_refs if run_ref is not None
-        )
+        expected_evidence = tuple(item for item in dependency_evidence if item is not None)
         _compute_node_state(
             node,
             acceptance,
@@ -861,8 +1036,7 @@ def project_pool(snapshot: PoolSnapshot, acceptance: AcceptanceSource) -> PoolRe
             if dependent in remaining:
                 indegree[dependent] -= 1
                 if indegree[dependent] == 0:
-                    available.append(dependent)
-                    available.sort(key=_task_key)
+                    heapq.heappush(available, (_task_key(dependent), dependent))
 
     tasks: list[PoolTask] = []
     all_run_refs: list[models.RunRef] = []
