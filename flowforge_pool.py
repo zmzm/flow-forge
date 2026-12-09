@@ -126,6 +126,9 @@ class PoolTaskInput:
             raise ValueError("PoolTaskInput.results must be typed NativeResultEvidence")
         if any(result.run_ref.task != self.task for result in self.results):
             raise ValueError("PoolTaskInput.results must belong to the same TaskRef")
+        run_refs = [result.run_ref for result in self.results]
+        if len(set(run_refs)) != len(run_refs):
+            raise ValueError("PoolTaskInput.results must contain unique RunRefs")
 
 
 @dataclass(frozen=True)
@@ -978,14 +981,15 @@ def project_pool(snapshot: PoolSnapshot, acceptance: AcceptanceSource) -> PoolRe
             queue.append(predecessor)
 
     excluded = cycle_nodes | downstream_nodes
-    for task in cycle_nodes:
+    for task in sorted(excluded, key=_task_key):
         node = valid_tasks[task]
-        node.state = "blocked"
-        node.reasons = (PoolReason("cycle", cycle_route[task]),)
-    for task in downstream_nodes:
-        node = valid_tasks[task]
-        node.state = "blocked"
-        node.reasons = (PoolReason("cycle", cycle_route[task]),)
+        cycle_reason = PoolReason("cycle", cycle_route[task])
+        if node.running:
+            node.state = "running"
+            node.reasons = (PoolReason("running", (task,)), cycle_reason)
+        else:
+            node.state = "blocked"
+            node.reasons = (cycle_reason,)
 
     for task, node in nodes.items():
         if node.invalid_reason is not None:

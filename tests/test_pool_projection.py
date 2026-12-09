@@ -80,6 +80,15 @@ def terminal_entry(run_ref, outcome="succeeded"):
     }
 
 
+def running_entry(run_ref):
+    return {
+        "runner_schema_version": 1,
+        "ref": {"attempt_id": f"native-{run_ref.run_id}"},
+        "phase": "active",
+        "platform_run_id": str(run_ref.run_id),
+    }
+
+
 def row(task_ref, *, revision=1, dependencies=(), status="todo", history=()):
     return {
         "id": task_ref.local_id,
@@ -289,6 +298,67 @@ class PoolProjectionTests(unittest.TestCase):
         self.assertEqual(path_c[0], task_c)
         for index in range(len(path_c) - 1):
             self.assertNotEqual((path_c[index], path_c[index + 1]), (task_c, task_a))
+
+    def test_running_cycle_member_and_downstream_keep_running_with_cycle_diagnostic(self):
+        binding_a = binding("one", PROJECT_A, WORKSPACE_A, QUEUE_A)
+        task_a = binding_a.task_ref("a")
+        task_b = binding_a.task_ref("b")
+        task_c = binding_a.task_ref("c")
+        task_d = binding_a.task_ref("d")
+        task_invalid = binding_a.task_ref("invalid")
+        run_a = run(task_a, UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa6"))
+        run_c = run(task_c, UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb3"))
+        run_invalid = run(task_invalid, UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc"))
+        run_unknown = run(task_invalid, UUID("dddddddd-dddd-4ddd-8ddd-dddddddddddd"))
+        latest = models.DependencySelector("latest_accepted")
+        snapshot = pool.PoolSnapshot(
+            projects=(
+                project(
+                    "one",
+                    binding_a,
+                    (
+                        row(
+                            task_a,
+                            dependencies=(models.Dependency(task_b, latest),),
+                            history=(running_entry(run_a),),
+                        ),
+                        row(task_b, dependencies=(models.Dependency(task_a, latest),)),
+                        row(
+                            task_c,
+                            dependencies=(models.Dependency(task_b, latest),),
+                            history=(running_entry(run_c),),
+                        ),
+                        row(task_d, dependencies=(models.Dependency(task_c, latest),)),
+                        row(
+                            task_invalid,
+                            history=(running_entry(run_invalid),),
+                        ),
+                    ),
+                    inputs=(
+                        task_input(
+                            task_invalid, ready=False, results=(native_result(run_unknown),)
+                        ),
+                    ),
+                ),
+            )
+        )
+        source = FakeAcceptance(
+            {(task_c, "latest_accepted", None, None): FakeAcceptance.accepted(task_c, run_c)}
+        )
+
+        result = pool.project_pool(snapshot, source)
+        by_ref = {item.task: item for item in result.tasks}
+        self.assertEqual(by_ref[task_a].state, "running")
+        self.assertEqual(by_ref[task_c].state, "running")
+        for task in (task_a, task_c):
+            self.assertEqual(by_ref[task].reasons[0].reason, "running")
+            cycle_reasons = [reason for reason in by_ref[task].reasons if reason.reason == "cycle"]
+            self.assertEqual(len(cycle_reasons), 1)
+            self.assertEqual(cycle_reasons[0].path[0], task)
+        self.assertEqual(by_ref[task_b].state, "blocked")
+        self.assertEqual(by_ref[task_d].state, "blocked")
+        self.assertEqual(by_ref[task_invalid].state, "blocked")
+        self.assertEqual(by_ref[task_invalid].reasons[0].reason, "result_run_not_in_snapshot")
 
     def test_missing_unavailable_self_edge_distinct(self):
         binding_a = binding("one", PROJECT_A, WORKSPACE_A, QUEUE_A)
@@ -635,6 +705,23 @@ class PoolProjectionTests(unittest.TestCase):
         item = result.tasks[0]
         self.assertEqual(item.state, "review")
         self.assertIn("result_digest_mismatch", {reason.reason for reason in item.reasons})
+
+    def test_conflicting_duplicate_result_run_refs_are_rejected(self):
+        binding_a = binding("one", PROJECT_A, WORKSPACE_A, QUEUE_A)
+        task_a = binding_a.task_ref("duplicate-result")
+        run_a = run(task_a, UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa7"))
+
+        with self.assertRaises(ValueError) as raised:
+            pool.PoolTaskInput(
+                task_a,
+                readiness=None,
+                results=(
+                    native_result(run_a, EVIDENCE),
+                    native_result(run_a, STALE_EVIDENCE),
+                ),
+            )
+
+        self.assertIn("PoolTaskInput.results must contain unique RunRefs", str(raised.exception))
 
     def test_downstream_captured_digest_stale_invalidates_acceptance(self):
         binding_a = binding("one", PROJECT_A, WORKSPACE_A, QUEUE_A)
