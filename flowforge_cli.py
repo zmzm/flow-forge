@@ -153,6 +153,17 @@ def parser():
     pool_rebind.add_argument("--actor", required=True)
     pool_rebind.add_argument("--reason", required=True)
     output_option(pool_rebind)
+    trello = sub.add_parser(
+        "trello", help="Inspect or manually synchronize a project's Trello board"
+    )
+    trello_actions = trello.add_subparsers(dest="action", required=True)
+    for action in ("status", "pull", "push"):
+        cmd = trello_actions.add_parser(action)
+        cmd.add_argument("--project")
+        output_option(cmd)
+        if action != "status":
+            cmd.add_argument("--apply", action="store_true", help="Default is a read-only preview")
+            cmd.add_argument("--expected-plan", metavar="DIGEST")
     return root
 
 
@@ -235,6 +246,9 @@ def dispatch(args, allow_legacy=False):
     from flowforge_agents import catalog, import_library
     from flowforge_storage import atomic_json, file_transaction
     from flowforge_sync import reset_task, sync
+
+    if args.command == "trello":
+        return _dispatch_trello(args)
 
     if args.command == "pool":
         return _dispatch_pool(args)
@@ -379,6 +393,59 @@ def dispatch(args, allow_legacy=False):
         return status(context, args.db), 0, context
     result, code = execute(args, context)
     return result, code, context
+
+
+def _dispatch_trello(args: argparse.Namespace) -> tuple[dict, int, RuntimeContext | None]:
+    from flowforge_pool_identity import IdentityConflict
+    from flowforge_trello import apply_pull, preview_pull
+    from flowforge_trello_client import RemoteError, TrelloClient
+    from flowforge_trello_export import NativeExportEvidence, apply_push, preview_push
+    from flowforge_trello_state import State, SyncError
+
+    context = None
+    envelope = {"trello_schema_version": 1, "action": args.action}
+    try:
+        if not args.project:
+            raise SyncError("project_required", "Trello requires an explicit --project")
+        context = resolve_context(args.project)
+        if args.action == "status":
+            from flowforge_trello_export import integration_status
+
+            return {**envelope, **integration_status(State.open(context))}, 0, context
+        if bool(args.apply) != bool(args.expected_plan):
+            raise SyncError("plan_required", "Use --apply and --expected-plan together")
+        State.open(context)
+        client = TrelloClient.from_env()
+        if args.action == "pull":
+            report = (
+                apply_pull(context, client, args.expected_plan)
+                if args.apply
+                else preview_pull(context, client)
+            )
+        elif args.apply:
+            report = apply_push(context, client, NativeExportEvidence(), args.expected_plan)
+        else:
+            report = preview_push(context, client, NativeExportEvidence())
+        issues = {
+            "acceptance_unavailable",
+            "auth_required",
+            "conflict",
+            "deferred",
+            "inaccessible",
+            "needs_reconciliation",
+            "remote_error",
+        }
+        partial = any(outcome.disposition in issues for outcome in report.outcomes)
+        code = 1 if partial and args.apply else 0
+        return (
+            {**envelope, "applied": args.apply, "partial": partial, **asdict(report)},
+            code,
+            context,
+        )
+    except (SyncError, RemoteError) as error:
+        return {**envelope, "reason": error.code, "error": str(error)}, 2, context
+    except IdentityConflict as error:
+        return {**envelope, "reason": error.reason, "error": str(error)}, 2, context
 
 
 def _dispatch_pool(args: argparse.Namespace) -> tuple[dict, int, object]:

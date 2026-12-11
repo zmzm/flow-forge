@@ -233,7 +233,7 @@ def select_automatic_legacy_todo(
     """Select the first legacy-admissible TODO row, sharing admission policy.
 
     Month-gated future rows are recorded but not selected. Pool rows with
-    unresolved dependencies are skipped for platform recovery; any other
+    unresolved dependencies or Trello intake are skipped; any other
     admission failure (invalid policy or import fence) raises.
     """
     dependency_ids: list[str] = []
@@ -248,6 +248,8 @@ def select_automatic_legacy_todo(
         try:
             require_legacy_admission(tasks_file, task)
         except QueuePolicyError as exc:
+            if exc.reason == "trello_authorization_required":
+                continue
             if exc.reason != "pool_dependencies":
                 raise
             dependency_ids.append(str(task.get("id") or f"task{i + 1}"))

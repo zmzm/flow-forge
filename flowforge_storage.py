@@ -193,6 +193,15 @@ def require_legacy_admission(queue_path: Path, task: Mapping[str, Any]) -> None:
     """Reject pool rows that legacy CLI/TUI/API admission cannot authorize."""
     require_queue_writable(queue_path)
     _validate_platform_row(task)
+    if (
+        "trello_binding" in task
+        or str(task.get("id", "")).startswith("trello-")
+        and ("platform_task_ref" in task)
+    ):
+        raise QueuePolicyError(
+            "trello_authorization_required",
+            "Trello intake requires platform authorization",
+        )
     if _pool_dependencies(task):
         raise QueuePolicyError(
             "pool_dependencies",
