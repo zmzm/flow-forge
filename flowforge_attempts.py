@@ -105,6 +105,21 @@ def _validate_record(record: dict[str, Any]) -> None:
             raise ValueError("platform_run_id must be a canonical UUID string") from error
         if str(parsed) != platform_run_id:
             raise ValueError("platform_run_id must be a canonical UUID string")
+    isolated = record.get("run_snapshot")
+    runtime_workspace = ref["workspace"]
+    if isolated is not None:
+        run = RunRef.from_json(isolated["run"])
+        runtime_workspace = isolated["worktree"]
+        if (
+            isolated.get("schema_version") != 1
+            or isolated["attempt_id"] != ref["attempt_id"]
+            or isolated["request_id"] != ref["request_id"]
+            or run.task.local_id != ref["task_id"]
+            or str(run.run_id) != platform_run_id
+            or not Path(isolated["run_root"]).is_absolute()
+            or runtime_workspace != str(Path(isolated["run_root"]) / "worktree")
+        ):
+            raise ValueError("Invalid isolated run binding")
     seen: set[str] = set()
     if not isinstance(record.get("reconciliation_receipts"), list):
         raise ValueError("Invalid reconciliation receipts")
@@ -164,12 +179,12 @@ def _validate_record(record: dict[str, Any]) -> None:
                 or not isinstance(observation.get("kind"), str)
                 or (
                     "session" in observation
-                    and not _session_valid(observation["session"], ref["workspace"], runner)
+                    and not _session_valid(observation["session"], runtime_workspace, runner)
                 )
             ):
                 raise ValueError("Invalid runner observation evidence")
             previous = observation["sequence"]
-        if "session" in step and not _session_valid(step["session"], ref["workspace"], runner):
+        if "session" in step and not _session_valid(step["session"], runtime_workspace, runner):
             raise ValueError("Invalid native session evidence")
         if "process" in step:
             process = step["process"]
@@ -185,7 +200,7 @@ def _validate_record(record: dict[str, Any]) -> None:
             raise ValueError("Spawned step has no process evidence")
         if step["phase"] == "finished":
             result = step.get("result")
-            if not _result_valid(result, ref["workspace"], runner):
+            if not _result_valid(result, runtime_workspace, runner):
                 raise ValueError("Invalid native result evidence")
             if (
                 result["outcome"] != "unknown" or result["cleanup_confirmed"]
@@ -215,8 +230,8 @@ def _validate_record(record: dict[str, Any]) -> None:
         old, new = receipt["previous"], receipt["result"]
         runner = step["snapshot"]["runner"]
         if (
-            not _result_valid(old, ref["workspace"], runner)
-            or not _result_valid(new, ref["workspace"], runner)
+            not _result_valid(old, runtime_workspace, runner)
+            or not _result_valid(new, runtime_workspace, runner)
             or (old["outcome"] in TERMINAL and old["outcome"] != new["outcome"])
             or (old["cleanup_confirmed"] and not new["cleanup_confirmed"])
             or (receipt["step_id"] in reconciled and reconciled[receipt["step_id"]] != old)
@@ -226,6 +241,13 @@ def _validate_record(record: dict[str, Any]) -> None:
     for step_id, result in reconciled.items():
         if _step(record, step_id).get("result") != result:
             raise ValueError("Reconciliation receipt conflicts with native result")
+    if not record["steps"] and (
+        isolated is None
+        or record["phase"] != "terminal"
+        or record.get("outcome") not in {"cancelled", "timed_out"}
+        or record.get("dispatch_proven_absent") is not True
+    ):
+        raise ValueError("Native attempt has no dispatch evidence")
     if record["phase"] == "terminal":
         if record.get("outcome") not in TERMINAL or not all(_known(s) for s in record["steps"]):
             raise ValueError("Invalid terminal runner history")
@@ -259,7 +281,6 @@ def project_runner_history(
             or not isinstance(ref["attempt_id"], str)
             or not ref["attempt_id"]
             or entry.get("phase") not in {"prepared", "active", "blocked", "terminal"}
-            or not entry["steps"]
         ):
             return None
         _validate_record(entry)
@@ -267,15 +288,26 @@ def project_runner_history(
         return None
     terminal = entry["phase"] == "terminal"
     ok = entry.get("outcome") == "succeeded"
-    last_step = entry["steps"][-1]
+    isolated = entry.get("run_snapshot")
+    if isolated is not None and ok:
+        from flowforge_run_evidence import verify_result
+
+        ok = verify_result(entry.get("result_evidence"), isolated)
+        terminal = terminal and ok
+    last_step = entry["steps"][-1] if entry["steps"] else {}
     session = last_step.get("session") or last_step.get("result", {}).get("session") or {}
     return {
         "attempt_id": ref["attempt_id"],
         "terminal": terminal,
         "ok": ok,
         "status": ("done" if ok else "failed") if terminal else None,
-        "stage_id": last_step["step_id"],
+        "stage_id": last_step.get("step_id"),
         "session_id": session.get("native_id"),
+        **(
+            {"outcome": entry["outcome"] if terminal else "unknown", "run": isolated["run"]}
+            if isolated is not None
+            else {}
+        ),
     }
 
 
@@ -326,7 +358,6 @@ def _records(context: RuntimeContext) -> list[tuple[str, dict[str, Any]]]:
                 or "request_id" not in ref
                 or not (ref["request_id"] is None or isinstance(ref["request_id"], str))
                 or not isinstance(steps, list)
-                or not steps
                 or not all(isinstance(step, dict) for step in steps)
                 or entry.get("phase") not in {"prepared", "active", "blocked", "terminal"}
             ):
@@ -566,6 +597,7 @@ def prepare_step(
     *,
     lease: ExecutionLocks,
     presentation: Mapping[str, str | None] | None = None,
+    isolated_snapshot: dict[str, Any] | None = None,
 ) -> None:
     """Reserve globally, seal history and fsync intent; normal return permits start.
 
@@ -587,6 +619,8 @@ def prepare_step(
         if len(matching) != 1:
             raise ValueError("Duplicate runner history")
         record = matching[0]
+        if record.get("run_snapshot") != isolated_snapshot:
+            raise ValueError("Run snapshot changed between steps")
         if record["phase"] not in {"prepared", "active"}:
             raise ValueError("Attempt is not dispatchable")
         _owned_guard(context, request.ref, record)
@@ -599,7 +633,11 @@ def prepare_step(
         _verify_outputs(record["steps"][-1])
     else:
         assert_dispatch_allowed(context, request.ref.task_id, lease=lease)
-        platform_run_id = _new_platform_run_id(context, request.ref.task_id)
+        platform_run_id = (
+            str(RunRef.from_json(isolated_snapshot["run"]).run_id)
+            if isolated_snapshot is not None
+            else _new_platform_run_id(context, request.ref.task_id)
+        )
         record = {
             "runner_schema_version": 1,
             "ref": _ref(request.ref),
@@ -613,6 +651,8 @@ def prepare_step(
         }
         if platform_run_id is not None:
             record["platform_run_id"] = platform_run_id
+        if isolated_snapshot is not None:
+            record["run_snapshot"] = isolated_snapshot
         if presentation is not None:
             for key in ("log_path", "previous_session_id", "session_strategy"):
                 record[key] = presentation.get(key)
@@ -715,7 +755,7 @@ def record_observation(
             raise ValueError("Invalid native session evidence")
         receipt["session"] = {
             "runner": step["snapshot"]["runner"],
-            "workspace": event.ref.workspace,
+            "workspace": record.get("run_snapshot", {}).get("worktree", event.ref.workspace),
             "native_id": session_id,
             "turn_id": event.payload.get("turn_id"),
         }
@@ -735,7 +775,14 @@ def record_observation(
         step["session"] = receipt["session"]
         record["session_id"] = receipt["session"]["native_id"]
     # Output deltas are not history. Their sequence still orders later receipts.
-    if event.kind in {"session", "observation", "terminal", "interaction_required"}:
+    if event.kind in {
+        "session",
+        "observation",
+        "terminal",
+        "interaction_required",
+        "cancelled",
+        "timed_out",
+    }:
         observations.append(receipt)
     _save(context, event.ref, record)
     if guard is not None and "session" in receipt:
@@ -763,7 +810,8 @@ def finish_step(
         raise ValueError("Native terminal/cleanup requires recorded process evidence")
     session = result.session
     if session and (
-        session.workspace != ref.workspace or session.runner != step["snapshot"]["runner"]
+        session.workspace != record.get("run_snapshot", {}).get("worktree", ref.workspace)
+        or session.runner != step["snapshot"]["runner"]
     ):
         raise ValueError("Native session belongs to another runner or workspace")
     evidence = {
@@ -813,6 +861,8 @@ def finalize_attempt(
     outcome: str,
     *,
     lease: ExecutionLocks,
+    result_evidence: dict[str, Any] | None = None,
+    before_next_step: bool = False,
 ) -> None:
     """Pipeline calls after artifact/completion acceptance; native success alone cannot finalize."""
     _check(context, ref, lease)
@@ -820,6 +870,12 @@ def finalize_attempt(
     _owned_guard(context, ref, record)
     if outcome not in TERMINAL or not all(_known(step) for step in record["steps"]):
         raise ValueError("Finalization requires native terminal and cleanup evidence")
+    if record.get("run_snapshot") is not None and outcome == "succeeded":
+        from flowforge_run_evidence import verify_result
+
+        if not verify_result(result_evidence, record["run_snapshot"]):
+            raise ValueError("Isolated success requires verified result evidence")
+        record["result_evidence"] = result_evidence
     if outcome == "succeeded":
         for step in record["steps"]:
             if step["result"]["outcome"] != "succeeded":
@@ -829,6 +885,11 @@ def finalize_attempt(
     if (
         outcome in {"cancelled", "timed_out"}
         and record["steps"][-1]["result"]["outcome"] != outcome
+        and not (
+            before_next_step
+            and record.get("run_snapshot") is not None
+            and record["steps"][-1]["result"]["outcome"] == "succeeded"
+        )
     ):
         raise ValueError("Final outcome has no native evidence")
     record.update(phase="terminal", outcome=outcome)
@@ -836,3 +897,52 @@ def finalize_attempt(
     record["status"] = "done" if record["ok"] else "failed"
     _save(context, ref, record)
     _remove_guard(context)
+
+
+def record_isolated_no_dispatch(
+    context: RuntimeContext,
+    ref: AttemptRef,
+    snapshot: dict[str, Any],
+    outcome: str,
+    *,
+    lease: ExecutionLocks,
+) -> None:
+    """Persist an exact terminal cancellation before any runner is handed work."""
+    _check(context, ref, lease)
+    assert_dispatch_allowed(context, ref.task_id, lease=lease)
+    if any(entry["ref"] == _ref(ref) for _, entry in _records(context)):
+        raise ValueError("An existing attempt cannot claim no dispatch")
+    _save(
+        context,
+        ref,
+        {
+            "runner_schema_version": 1,
+            "ref": _ref(ref),
+            "phase": "terminal",
+            "steps": [],
+            "reconciliation_receipts": [],
+            "attempt_id": ref.attempt_id,
+            "request_id": ref.request_id,
+            "platform_run_id": str(RunRef.from_json(snapshot["run"]).run_id),
+            "run_snapshot": snapshot,
+            "dispatch_proven_absent": True,
+            "session_id": None,
+            "outcome": outcome,
+            "ok": False,
+            "status": "failed",
+        },
+    )
+
+
+def clear_isolated_terminal_guard(
+    context: RuntimeContext,
+    ref: AttemptRef,
+    *,
+    lease: ExecutionLocks,
+) -> None:
+    _check(context, ref, lease)
+    record = _history(context, ref)
+    if record.get("run_snapshot") is None or record["phase"] != "terminal":
+        raise ValueError("Isolated guard cleanup requires terminal history")
+    if _owned_guard(context, ref, record) is not None:
+        _remove_guard(context)
