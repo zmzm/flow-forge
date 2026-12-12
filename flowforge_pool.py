@@ -475,7 +475,9 @@ def _parse_row(
     for entry in history:
         if not isinstance(entry, dict):
             raise _PoolRowError("invalid_history", "task history entries must be objects")
-        typed = entry.get("runner_schema_version") == 1
+        snapshot = entry.get("run_snapshot")
+        fixture = isinstance(snapshot, dict) and snapshot.get("fixture_mode") is not None
+        typed = entry.get("runner_schema_version") == 1 and not fixture
         if typed:
             phase = entry.get("phase")
             if phase == "terminal":
