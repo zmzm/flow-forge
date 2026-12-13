@@ -153,6 +153,22 @@ def parser():
     pool_rebind.add_argument("--actor", required=True)
     pool_rebind.add_argument("--reason", required=True)
     output_option(pool_rebind)
+    review = sub.add_parser("review", help="Review and decide on an isolated pilot result")
+    actions = review.add_subparsers(dest="action", required=True)
+    for action in ("status", "start", "accept", "return", "reject", "repair", "reconcile"):
+        cmd = actions.add_parser(action)
+        cmd.add_argument("--project", required=True)
+        cmd.add_argument("--task-id", required=True)
+        output_option(cmd)
+        if action in ("start", "repair", "reconcile"):
+            cmd.add_argument("--review-id", required=True)
+        if action == "start":
+            cmd.add_argument("--request-id", required=True)
+            cmd.add_argument("--criteria", type=Path, required=True)
+        if action in ("accept", "return", "reject"):
+            cmd.add_argument("--decision-id", required=True)
+        if action in ("return", "reject"):
+            cmd.add_argument("--reason", required=True)
     trello = sub.add_parser(
         "trello", help="Inspect or manually synchronize a project's Trello board"
     )
@@ -246,6 +262,33 @@ def dispatch(args, allow_legacy=False):
     from flowforge_agents import catalog, import_library
     from flowforge_storage import atomic_json, file_transaction
     from flowforge_sync import reset_task, sync
+
+    if args.command == "review":
+        import flowforge_review as review
+
+        review_context = resolve_context(args.project)
+        if args.action == "status":
+            result = review.review_status(review_context, args.task_id)
+        elif args.action == "start":
+            result = review.start_review(
+                review_context, args.task_id, args.request_id, args.criteria, args.review_id
+            )
+        elif args.action == "repair":
+            result = review.start_repair(review_context, args.task_id, args.review_id)
+        elif args.action == "reconcile":
+            result = review.reconcile_review(review_context, args.task_id, args.review_id)
+        else:
+            result = review.decide(
+                review_context,
+                args.task_id,
+                args.decision_id,
+                args.action,
+                getattr(args, "reason", ""),
+            )
+        failed = (args.action == "start" and result["verdict"] != "passed") or (
+            args.action == "repair" and not result.get("ok")
+        )
+        return result, int(failed), review_context
 
     if args.command == "trello":
         return _dispatch_trello(args)

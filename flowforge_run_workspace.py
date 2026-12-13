@@ -36,8 +36,11 @@ class IsolatedRunSpec:
     expected_task: TaskRef | None = None
     expected_revision: int | None = None
     isolation_probe: Path | None = None
+    repair_review: str | None = None
 
     def __post_init__(self) -> None:
+        if self.repair_review is not None and self.request_id != self.repair_review:
+            raise ValueError("Repair request must use its review key")
         if not self.task_id or "/" in self.task_id or self.task_id.startswith("."):
             raise ValueError("Isolated task id must be a queue-local identifier")
         if self.fixture_mode not in FIXTURE_MODES:
