@@ -5,7 +5,7 @@ from __future__ import annotations
 import shutil
 import time
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pipeline_runner as pr
 from flowforge_attempts import (
@@ -31,6 +31,9 @@ from flowforge_storage import (
     append_history,
     require_legacy_admission,
 )
+
+if TYPE_CHECKING:
+    from flowforge_run_workspace import IsolatedRunSpec
 
 
 class ConfigurationError(ValueError):
@@ -61,6 +64,7 @@ def dispatch_runner_step(
     sink: EventSink,
     *,
     control: pr.RunControl | None = None,
+    isolated_snapshot: dict[str, Any] | None = None,
 ) -> RunnerResult:
     """Persist dispatch intent before start and native evidence before returning."""
     lease.assert_held(context)
@@ -88,11 +92,13 @@ def dispatch_runner_step(
     def observe(event: RunnerEvent) -> None:
         if event.ref != request.ref or event.step_id != request.step_id:
             raise ValueError("Runner event belongs to another step or attempt")
-        if event.kind in {"process", "session", "terminal", "interaction_required"}:
+        if event.kind in {"process", "session", "terminal", "interaction_required"} or (
+            isolated_snapshot is not None and event.kind in {"cancelled", "timed_out"}
+        ):
             record_observation(context, event, lease=lease)
         sink(event)
 
-    prepare_step(context, request, lease=lease)
+    prepare_step(context, request, lease=lease, isolated_snapshot=isolated_snapshot)
     attempt = runner.start(request, observe)
     try:
         if control is not None:
@@ -329,6 +335,32 @@ class Execution:
                             ),
                         },
                     )
+
+    @classmethod
+    def run_isolated(
+        cls,
+        context: RuntimeContext,
+        spec: IsolatedRunSpec,
+        *,
+        control: pr.RunControl | None = None,
+        callback: EventSink | None = None,
+    ) -> dict[str, Any]:
+        """Run the operator-authorized fixed offline pilot using native attempt history."""
+        from flowforge_isolated import run_isolated
+
+        return run_isolated(context, spec, control=control, callback=callback)
+
+    @classmethod
+    def reconcile_isolated(
+        cls,
+        context: RuntimeContext,
+        task_id: str,
+        request_id: str,
+    ) -> dict[str, Any]:
+        """Resolve this pilot's durable reservation from proof for the original request."""
+        from flowforge_isolated import reconcile_isolated
+
+        return reconcile_isolated(context, task_id, request_id)
 
     def close(self) -> None:
         if self._locks is not None:

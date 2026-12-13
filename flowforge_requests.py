@@ -225,6 +225,10 @@ def project_record(record: dict) -> dict:
             if isinstance(identifier, str) and re.fullmatch(pattern, identifier):
                 value["diagnostics"][key] = identifier
         value["task_status"] = attempt.get("status")
+        if "run" in attempt:
+            value["diagnostics"].update(
+                platform_run=attempt["run"], native_outcome=attempt["outcome"]
+            )
         if attempt["terminal"]:
             ok = attempt.get("ok") is True
             value.update(

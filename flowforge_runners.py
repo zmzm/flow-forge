@@ -115,10 +115,14 @@ class RunnerRequest:
     permission_refs: tuple[str, ...]
     timeout: float | None
     resume: SessionRef | None
+    runtime_workspace: Path | None = None
 
     def __post_init__(self) -> None:
         workspace = self.workspace.resolve()
         object.__setattr__(self, "workspace", workspace)
+        runtime_workspace = workspace if self.runtime_workspace is None else self.runtime_workspace
+        runtime_workspace = runtime_workspace.resolve()
+        object.__setattr__(self, "runtime_workspace", runtime_workspace)
         if str(workspace) != self.ref.workspace:
             raise ValueError("Attempt workspace does not match request workspace")
         if self.resume and (

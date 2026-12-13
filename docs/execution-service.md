@@ -114,3 +114,33 @@ and Telegram relay. Preserve the planner isolation. Verify capabilities/read pat
 without running a task. Never roll back the reader to the schema 1 executor with
 schema 2 records in its store; keep the API 2 reader or use a reviewed read-only
 archive path. Do not clear claims, restore old approvals, or replay unknown work.
+
+## FP-07 isolated offline pilot
+
+Use `Execution.run_isolated(context, IsolatedRunSpec(...))` from trusted local
+Python code against disposable registered Git projects. The spec accepts the local
+task ID, expected base commit, optional expected TaskRef and revision, a wall-time
+budget for runner steps, and a UUID request key. Use the same key to look up that
+attempt. An optional RunControl cancels the scoped invocation. The pilot substitutes
+a fixed local fixture for each selected workflow step and chains the step outputs.
+
+The host needs Linux pidfds, Git, and an unprivileged Bubblewrap installation with
+user, PID, and network namespaces. The fixture writes into a private checkout and
+artifact directory. Its Git metadata and staged inputs are mounted read-only and
+the host project and credential paths are outside its mounts. The supervisor owns
+the logs, native history, and local result bundle. The fixture cannot publish or
+deploy results. The technical outcome applies to this offline fixture, so the pool
+does not treat a fixture success as a task implementation ready for acceptance.
+
+Native history links the scoped RunRef, request key, native attempt, sessions,
+workspace, and output evidence. On success the supervisor writes a local result
+commit, if changed, in the private repository and seals a binary-capable diff,
+outputs, logs, and observations in its bundle. API 2 can project linked native
+history. Existing API 2 submit, CLI, and TUI paths retain their existing admission
+and execution behavior. This pilot adds no public isolated-run transport.
+
+For a stale reservation, `Execution.reconcile_isolated(context, task_id, request_id)`
+uses the original request's terminal history or verifies a sealed bundle with prior
+native cleanup and output evidence. If it cannot prove the outcome, the reservation
+remains fenced. It does not rerun the request. The pilot's reservation is shared
+across the user's registered projects and config/state root overrides.
