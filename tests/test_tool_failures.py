@@ -34,8 +34,11 @@ def event_script(events):
 
 class ToolFailureTests(PipelineIntegrationTestCase):
     def stream(self, events):
+        # Large synthetic events can exceed the OS limit for a single argument.
+        script = self.tmp / "tool-events.py"
+        script.write_text(event_script(events), encoding="utf-8")
         return oc.run_step(
-            [sys.executable, "-c", event_script(events)],
+            [sys.executable, str(script)],
             cwd=self.project,
             log_path=self.tmp / "step.log",
             agent="test",
