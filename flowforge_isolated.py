@@ -62,6 +62,7 @@ def run_isolated(
                     not isinstance(snapshot, dict)
                     or snapshot["run"]["task"] != task.to_json()
                     or snapshot.get("fixture_mode") != spec.fixture_mode
+                    or snapshot.get("review_id") != spec.repair_review
                     or snapshot.get("isolation_probe") != str(probe)
                     or snapshot.get("expected_task_revision") != spec.expected_revision
                     or snapshot.get("time_limit") != spec.timeout
@@ -107,13 +108,18 @@ def run_isolated(
             if index is None:
                 raise ConfigurationError("Task not found for isolated pilot")
             row = rows[index]
-            revision = row.get("platform_policy", {}).get("task_revision", 1)
+            from flowforge_review import repair_input, task_revision
+
+            revision = task_revision(row)
             if spec.expected_revision is not None and revision != spec.expected_revision:
                 raise ConfigurationError("Isolated task revision changed")
             lease = execution._require_open()
             assert_dispatch_allowed(context, spec.task_id, lease=lease)
             require_legacy_admission(context.tasks_file, row)
-            if row.get("status") not in {"todo", "failed"}:
+            repair = None
+            if spec.repair_review is not None:
+                repair = repair_input(context, spec.task_id, spec.repair_review)
+            elif row.get("status") not in {"todo", "failed"}:
                 raise ConfigurationError("Isolated pilot requires a todo or failed task")
             steps = pr.read_step_configs(context.workflow_path(row))
             selected = pr.task_run_step_ids(row)
@@ -157,6 +163,13 @@ def run_isolated(
                 "time_limit": spec.timeout,
                 "step_ids": [step["id"] for step in steps],
             }
+            if repair is not None:
+                snapshot.update(kind="repair", **repair)
+                repair_path = input_path.with_name("repair.md")
+                repair_path.write_bytes(
+                    read_regular(input_path) + b"\n" + json.dumps(repair, sort_keys=True).encode()
+                )
+                input_path = repair_path
             deadline = time.monotonic() + spec.timeout
             outcome: Outcome = "succeeded"
             earlier_steps = False
