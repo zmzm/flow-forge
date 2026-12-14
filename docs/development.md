@@ -16,7 +16,10 @@ python3 -m venv .venv
 The check command runs Ruff lint, Ruff format verification, mypy, compilation and
 the complete unittest suite. It stops at the first failure and uses the same
 interpreter for every check. CI runs this command with UI dependencies installed.
-Separate CI jobs compile and test headless environments on Python 3.10, 3.12 and 3.13.
+A separate CI job compiles and tests the headless installation on Python 3.10,
+the minimum supported version. The full quality job runs on Python 3.13.
+CI runs on pull requests and pushes to `main`; newer runs cancel older runs
+for the same pull request.
 
 For a headless environment without development tools:
 
