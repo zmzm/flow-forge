@@ -21,6 +21,14 @@ the minimum supported version. The full quality job runs on Python 3.13.
 CI runs on pull requests and pushes to `main`; newer runs cancel older runs
 for the same pull request.
 
+A separate Ubuntu 22.04 job installs Bubblewrap and runs the isolation and review
+suites. An empty run or any skipped test in those suites fails that job. This
+exercises offline isolation and review fixtures, not a live provider or Trello.
+The `CI green` job requires success from headless, quality, and isolation; a
+failed, skipped, or cancelled prerequisite does not pass. Make `CI green` a
+required check in the default branch's protection or ruleset to enforce it at
+merge time.
+
 For a headless environment without development tools:
 
 ```bash
