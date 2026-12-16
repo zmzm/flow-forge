@@ -6,14 +6,15 @@ from tests import _bootstrap as _bootstrap
 
 # isort: split
 
-from flowforge_storage import atomic_json, read_tasks_jsonl
+from flowforge_pool_identity import identity_path, plan_binding
+from flowforge_storage import atomic_json, read_tasks_jsonl, write_tasks_jsonl
 from tests.support.projects import ProjectCase
 
 
 class DelegationCLITests(ProjectCase):
     def setUp(self):
         super().setUp()
-        self.task()
+        self.task_source = self.task()
         self.invoke("sync", "--project", "one")
         self.task_id = read_tasks_jsonl(self.context.tasks_file)[0]["id"]
         self.git("init", "-q")
@@ -31,7 +32,19 @@ class DelegationCLITests(ProjectCase):
         self.summary = {"need": "exploration", "scope": "docs", "worker_scopes": ["src"]}
         self.finding = {"path": "docs/contract.md", "line": 2, "finding": "Two lines in source."}
         atomic_json(self.request, self.summary)
-        atomic_json(self.report, {"owner": "explorer", "evidence": [self.finding]})
+        self.write_report()
+
+    def write_report(self, **fields):
+        plan = self.cli("plan")
+        atomic_json(
+            self.report,
+            {
+                "plan_sha256": plan["plan_sha256"],
+                "owner": "explorer",
+                "evidence": [self.finding],
+                **fields,
+            },
+        )
 
     def git(self, *args):
         return subprocess.check_output(
@@ -85,30 +98,82 @@ class DelegationCLITests(ProjectCase):
             ("explorer", {**self.finding, "line": 3}),
         ):
             with self.subTest(owner=owner, ref=ref):
-                atomic_json(self.report, {"owner": owner, "evidence": [ref]})
+                self.write_report(owner=owner, evidence=[ref])
                 self.cli("audit", "--report", str(self.report), expected=2)
         atomic_json(self.request, {**self.summary, "scope": "."})
         (self.workspace / "ignored.md").write_text("hidden\n")
-        atomic_json(
-            self.report,
-            {"owner": "explorer", "evidence": [{**self.finding, "path": "ignored.md", "line": 1}]},
-        )
+        self.write_report(evidence=[{**self.finding, "path": "ignored.md", "line": 1}])
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.cli("audit", "--report", str(self.report), expected=2)
 
     def test_audit_rechecks_and_partial_metrics_do_not_claim_savings(self):
-        atomic_json(
-            self.report,
-            {
-                "owner": "explorer",
-                "evidence": [self.finding],
-                "rechecks": [{"path": "docs/contract.md", "reason": "critical"}],
-                "metrics": {
-                    "tokens": {"value": 234, "source": "fixture log", "coverage": "partial"}
-                },
-            },
+        self.write_report(
+            rechecks=[{"path": "docs/contract.md", "reason": "critical", "evidence_index": 0}],
+            metrics={"tokens": {"value": 234, "source": "fixture log", "coverage": "partial"}},
         )
         result = self.cli("audit", "--report", str(self.report))
+        self.assertEqual(result["rechecks"][0]["evidence_index"], 0)
+        self.assertEqual(result["rechecks"][0]["sha256"], result["evidence"][0]["sha256"])
         self.assertEqual(result["observations"]["tokens"]["coverage"], "partial")
         self.assertEqual(result["observations"]["tokens"]["value"], 234)
         self.assertFalse(result["savings_verified"])
+
+    def test_plan_fingerprint_is_required_and_reflects_committed_revision(self):
+        plan = self.cli("plan")
+        self.git("commit", "--allow-empty", "-qm", "next reviewed revision")
+        self.assertNotEqual(self.cli("plan")["plan_sha256"], plan["plan_sha256"])
+        with self.subTest("old plan fingerprint"):
+            result = self.cli("audit", "--report", str(self.report), expected=2)
+            self.assertIn("plan fingerprint", result["error"])
+        with self.subTest("no plan fingerprint"):
+            atomic_json(self.report, {"owner": "explorer", "evidence": [self.finding]})
+            result = self.cli("audit", "--report", str(self.report), expected=2)
+            self.assertIn("plan fingerprint", result["error"])
+        self.write_report()
+        self.cli("audit", "--report", str(self.report))
+
+    def test_subject_identifies_legacy_queue_and_platform_task_ref(self):
+        legacy = self.cli("plan")["subject"]["task_ref"]
+        self.assertEqual(legacy["kind"], "legacy")
+        self.assertEqual(legacy["queue"], str(self.context.tasks_file.resolve()))
+        self.assertEqual(legacy["workspace"], str(self.workspace.resolve()))
+
+        binding = plan_binding(self.context)
+        path = identity_path(self.context)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json(path, binding.to_json())
+        self.invoke("sync", "--project", "one")
+        self.write_report()
+        result = self.cli("audit", "--report", str(self.report))
+        ref = result["subject"]["task_ref"]
+        self.assertEqual(ref["kind"], "platform")
+        for key, value in binding.task_ref(self.task_id).to_json().items():
+            self.assertEqual(ref[key], value)
+
+    def test_rechecks_require_a_report_finding_and_match_scope(self):
+        for check in (
+            {"path": "docs/contract.md", "reason": "critical"},
+            {"path": "docs/contract.md", "reason": "critical", "evidence_index": 1},
+            {"path": ".gitignore", "reason": "critical", "evidence_index": 0},
+        ):
+            with self.subTest(check=check):
+                self.write_report(rechecks=[check])
+                self.cli("audit", "--report", str(self.report), expected=2)
+
+    def test_source_has_to_match_queue_and_be_unambiguous(self):
+        row = read_tasks_jsonl(self.context.tasks_file)[0]
+        self.task_source.write_text("# Revised description")
+        result = self.cli("plan", expected=2)
+        self.assertIn("source changed", result["error"])
+        self.task_source.write_text("# A task")
+        for key in ("source_missing", "source_changed"):
+            with self.subTest(flag=key):
+                write_tasks_jsonl(self.context.tasks_file, [{**row, key: True}])
+                self.cli("plan", expected=2)
+        self.context.tasks_file.write_text('{"id": "' + self.task_id + '"}\n')
+        result = self.cli("plan", expected=2)
+        self.assertIn("task_file", result["error"])
+        original = self.context.tasks_file.read_text()
+        self.context.tasks_file.write_text(original * 2)
+        result = self.cli("plan", expected=2)
+        self.assertIn("exactly one queue row", result["error"])

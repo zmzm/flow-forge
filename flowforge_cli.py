@@ -323,8 +323,8 @@ def dispatch(args, allow_legacy=False):
             audit_delegation,
             preview_delegation,
             read_document,
+            read_task,
         )
-        from flowforge_profile_selection import read_task
 
         delegation_context = resolve_context(args.project)
         row = read_task(delegation_context, args.task_id)

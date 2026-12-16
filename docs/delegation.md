@@ -51,19 +51,30 @@ request, report and audit JSON files outside that checkout:
 ```
 
 Use `trivial` for direct work or `diagnostics` for runtime investigation.
-`REPORT` is JSON, for example:
+Give the researcher the plan's `plan_sha256` when assigning the work. Copy
+that value from the original plan into the report, not from a new preview
+after receiving the report. After a scope, input, profile, or revision change,
+prepare a new plan and validate the findings against that plan. With
+`--reuse-from` use the new reuse plan's fingerprint; omit duplicate evidence.
+
+`REPORT` is JSON, for example (replace the placeholder with the plan value):
 
 ```json
-{"owner":"explorer","evidence":[{"path":"docs/runners.md","line":1,"finding":"Static availability is separate from native evidence."}]}
+{"plan_sha256":"<original plan_sha256>","owner":"explorer","evidence":[{"path":"docs/runners.md","line":1,"finding":"Static availability is separate from native evidence."}]}
 ```
 
-An optional `rechecks` list names a path, optional line, and `critical` or
+Each optional `rechecks` entry names a zero-based `evidence_index` in the
+selected report, an in-scope path, an optional line, and a `critical` or
 `unclear` reason. Optional `metrics` supply `tokens`, `cost_usd`,
 `duration_sec` or `rework_count`, each with `value`, `source`, and
 `coverage` (`complete` or `partial`). Missing measurements stay unknown.
-Audit evaluates a supplied report; it does not prove its conclusions.
-Reuse requires the same project, task, profile, commit and scope, and matching
-evidence files. Outputs are decision records, not authorization to dispatch.
+Audit validates report bindings and file references; fingerprints do not
+authenticate the author or prove the conclusions. Reuse requires a version-2
+audit, the same scoped task identity, source, profile, commit and scope, and
+matching evidence files. Migrated tasks use the platform TaskRef; other tasks
+are bound to canonical workspace, queue and source paths. Re-audit old
+reports against a fresh plan before reuse. Outputs are decision records,
+not authorization to dispatch.
 
 ## Transport boundaries
 

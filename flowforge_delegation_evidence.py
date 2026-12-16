@@ -15,12 +15,17 @@ from typing import Any
 
 from flowforge_config import RuntimeContext
 from flowforge_delegation import bounded_evidence, literal_path, plan_delegation
+from flowforge_pool_identity import IdentityConflict, read_valid_identity
+from flowforge_pool_migration import read_task_policy
 from flowforge_profile_selection import profile_binding
 from flowforge_run_evidence import digest_mapping
+from flowforge_run_workspace import _task_file
+from flowforge_storage import read_tasks_jsonl
 
 _MAX_DOCUMENT = 128 * 1024
 _MAX_EVIDENCE_FILE = 2 * 1024 * 1024
 _METRICS = ("tokens", "cost_usd", "duration_sec", "rework_count")
+_AUDIT_VERSION = 2
 _SHA = re.compile(r"[0-9a-f]{40,64}")
 
 
@@ -71,6 +76,53 @@ def _git(workspace: Path, *args: str) -> bytes:
         raise ValueError("A readable Git checkout with a committed HEAD is required") from error
 
 
+def read_task(context: RuntimeContext, task_id: str) -> dict[str, Any]:
+    matches = [row for row in read_tasks_jsonl(context.tasks_file) if str(row.get("id")) == task_id]
+    if len(matches) != 1:
+        raise ValueError(f"Expected exactly one queue row for task: {task_id}")
+    return matches[0]
+
+
+def _task_subject(context: RuntimeContext, task: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    if task.get("source_missing") or task.get("source_changed"):
+        raise ValueError("Task source is missing or changed; sync and reset as needed")
+    if not isinstance(task.get("task_file"), str) or not task["task_file"].strip():
+        raise ValueError("Task requires a non-empty task_file")
+
+    try:
+        binding = read_valid_identity(context)
+        platform = any(
+            key in task
+            for key in ("platform_task_ref", "platform_schema_version", "platform_policy")
+        )
+        if platform or binding is not None:
+            policy = read_task_policy(context, task)
+            task_ref = {"kind": "platform", **task["platform_task_ref"]}
+            expected_hash = policy.source_hash
+        else:
+            task_ref = {
+                "kind": "legacy",
+                "registration": context.project_id,
+                "local_id": task["id"],
+            }
+            expected_hash = task.get("source_hash")
+    except IdentityConflict as error:
+        raise ValueError(f"Invalid task identity: {error}") from error
+
+    path = _task_file(context, task)
+    source_digest = hashlib.sha256(_read_bounded(path, _MAX_EVIDENCE_FILE)).hexdigest()
+    if (
+        context.tasks_dir is not None or expected_hash is not None
+    ) and expected_hash != source_digest:
+        raise ValueError("Task source changed; sync and explicitly reset")
+    task_ref.update(
+        workspace=str(context.workspace.resolve()),
+        queue=str(context.tasks_file.resolve()),
+        source=str(path),
+    )
+    return task_ref, source_digest
+
+
 def _context(
     context: RuntimeContext, task: dict[str, Any], request: dict[str, Any]
 ) -> dict[str, Any]:
@@ -81,13 +133,13 @@ def _context(
     head = _git(workspace, "rev-parse", "HEAD").decode("ascii").strip()
     if not _SHA.fullmatch(head):
         raise ValueError("Git did not provide a complete commit fingerprint")
-    source = Path(task["task_file"])
-    source = source if source.is_absolute() else workspace / source
+    task_ref, source_digest = _task_subject(context, task)
     return {
         "project": context.project_id,
         "task": task["id"],
         "commit": head,
-        "source_sha256": hashlib.sha256(_read_bounded(source, _MAX_EVIDENCE_FILE)).hexdigest(),
+        "task_ref": task_ref,
+        "source_sha256": source_digest,
         "profile_sha256": digest_mapping(profile_binding(context, task)),
         "need": request.get("need"),
         "scope": request.get("scope"),
@@ -113,7 +165,9 @@ def _checked_ref(
     workspace: Path, value: dict[str, Any], scope: object
 ) -> tuple[str, int | None, str]:
     name, path = _path(workspace, value.get("path"), scope)
-    _git(workspace, "ls-files", "--error-unmatch", "--", name)
+    tracked = _git(workspace, "--literal-pathspecs", "ls-files", "-z", "--", name)
+    if os.fsencode(name) not in tracked.split(b"\0"):
+        raise ValueError(f"Expected tracked evidence file: {name}")
     raw = _read_bounded(path, _MAX_EVIDENCE_FILE)
     line = value.get("line")
     if "line" in value and (type(line) is not int or line < 1 or line > len(raw.splitlines())):
@@ -142,7 +196,11 @@ def _bind_evidence(
 def _from_previous(
     workspace: Path, previous: dict[str, Any], binding: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    if previous.get("audit_version") != 1 or previous.get("subject") != binding:
+    if (
+        type(previous.get("audit_version")) is not int
+        or previous["audit_version"] != _AUDIT_VERSION
+        or previous.get("subject") != binding
+    ):
         raise ValueError("Prior audit is for a different task, commit, scope, or profile")
     refs = previous.get("evidence")
     if not isinstance(refs, list):
@@ -180,7 +238,13 @@ def preview_delegation(
     plan = plan_delegation(selection)
     for worker in plan["workers"]:
         _path(workspace, worker["scope"], None)
-    return {"subject": subject, "plan": plan}
+    return {
+        "subject": subject,
+        "plan": plan,
+        "plan_sha256": digest_mapping(
+            {"version": _AUDIT_VERSION, "subject": subject, "plan": plan}
+        ),
+    }
 
 
 def _metrics(value: object) -> dict[str, dict[str, Any]]:
@@ -213,7 +277,9 @@ def _metrics(value: object) -> dict[str, dict[str, Any]]:
     return mapped
 
 
-def _rechecks(workspace: Path, report: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _rechecks(
+    workspace: Path, report: Mapping[str, Any], evidence: list[dict[str, Any]], scope: object
+) -> list[dict[str, Any]]:
     raw = report.get("rechecks", [])
     if not isinstance(raw, list) or len(raw) > 5:
         raise ValueError("Report at most five targeted rechecks")
@@ -221,13 +287,15 @@ def _rechecks(workspace: Path, report: Mapping[str, Any]) -> list[dict[str, Any]
     for value in raw:
         ref = _mapping(value, "Recheck")
         if (
-            not {"reason", "path"} <= set(ref)
-            or set(ref) - {"path", "line", "reason"}
+            not {"reason", "path", "evidence_index"} <= set(ref)
+            or set(ref) - {"path", "line", "reason", "evidence_index"}
             or ref["reason"] not in ("critical", "unclear")
+            or type(ref["evidence_index"]) is not int
+            or not 0 <= ref["evidence_index"] < len(evidence)
         ):
             raise ValueError("A recheck must identify a file and a critical or unclear claim")
-        _checked_ref(workspace, ref, None)
-        checked.append(ref)
+        _, _, digest = _checked_ref(workspace, ref, scope)
+        checked.append({**ref, "sha256": digest})
     return checked
 
 
@@ -241,10 +309,12 @@ def audit_delegation(
     preview = preview_delegation(context, task, request, previous)
     plan = preview["plan"]
     if (
-        set(report) - {"owner", "evidence", "rechecks", "metrics"}
+        set(report) - {"owner", "evidence", "rechecks", "metrics", "plan_sha256"}
         or report.get("owner") != plan["owner"]
     ):
         raise ValueError("Report must come from the named research owner")
+    if report.get("plan_sha256") != preview["plan_sha256"]:
+        raise ValueError("Report must match the original delegation plan fingerprint")
     provided = report.get("evidence", [])
     if previous is not None:
         if provided:
@@ -256,11 +326,11 @@ def audit_delegation(
         context.workspace, provided, preview["subject"]["scope"], required=plan["owner"] != "main"
     )
     return {
-        "audit_version": 1,
+        "audit_version": _AUDIT_VERSION,
         **preview,
         "owner": plan["owner"],
         "evidence": evidence,
-        "rechecks": _rechecks(context.workspace, report),
+        "rechecks": _rechecks(context.workspace, report, evidence, preview["subject"]["scope"]),
         "observations": _metrics(report.get("metrics", {})),
         "evidence_status": "references_verified",
         "native_execution_verified": False,
