@@ -41,7 +41,7 @@ def _task_selection(task: dict[str, Any]) -> tuple[str | None, int]:
         policy = TaskPolicy.from_json(decoded.pool)
         if policy.profile is not None and policy.profile.revision != 1:
             raise ValueError("Unsupported workflow profile version")
-        return (policy.profile.name if policy.profile else None), policy.revision
+        return (policy.profile.name if policy.profile else None), policy.profile_epoch
     value = decoded.overrides.get("profile")
     return (value["name"], value["epoch"]) if value is not None else (None, 0)
 
@@ -138,10 +138,17 @@ def profile_binding(context: RuntimeContext, row: dict[str, Any]) -> dict[str, A
     _, project_epoch = _config_profile(context)
     return {
         "profile": profile.snapshot(),
+        # Wire key retained; this binds the selection epoch, not TaskPolicy.revision.
         "task_revision": epoch,
         "project_revision": project_epoch if name is None else None,
         "bindings": _step_bindings(context, row, profile),
     }
+
+
+def repair_profile_binding(context: RuntimeContext, row: dict[str, Any]) -> dict[str, Any]:
+    """Describe the derived repair workflow; callers must enforce FP-08 admission."""
+    profile = resolve_profile(repair=True)
+    return {"profile": profile.snapshot(), "bindings": _step_bindings(context, row, profile)}
 
 
 def describe_profile(

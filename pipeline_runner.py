@@ -225,18 +225,26 @@ class AutomaticTodoSelection(NamedTuple):
     task_index: int | None
     future_todo: bool
     dependency_ids: tuple[str, ...]
+    offline_profile_ids: tuple[str, ...] = ()
 
 
 def select_automatic_legacy_todo(
-    tasks: list[dict[str, Any]], tasks_file: Path, max_month: int | None = None
+    tasks: list[dict[str, Any]],
+    tasks_file: Path,
+    max_month: int | None = None,
+    *,
+    context: RuntimeContext | None = None,
 ) -> AutomaticTodoSelection:
     """Select the first legacy-admissible TODO row, sharing admission policy.
 
     Month-gated future rows are recorded but not selected. Pool rows with
-    unresolved dependencies or Trello intake are skipped; any other
+    unresolved dependencies, Trello intake and offline profiles are skipped; any other
     admission failure (invalid policy or import fence) raises.
     """
+    from flowforge_profile_selection import selected_profile_id, task_profile_override
+
     dependency_ids: list[str] = []
+    offline_profile_ids: list[str] = []
     future_todo = False
     for i, task in enumerate(tasks):
         if task.get("status", "todo") != "todo":
@@ -254,8 +262,20 @@ def select_automatic_legacy_todo(
                 raise
             dependency_ids.append(str(task.get("id") or f"task{i + 1}"))
             continue
-        return AutomaticTodoSelection(i, future_todo, tuple(dependency_ids))
-    return AutomaticTodoSelection(None, future_todo, tuple(dependency_ids))
+        profile = (
+            selected_profile_id(context, task)
+            if context is not None and not context.legacy
+            else task_profile_override(task) or "legacy"
+        )
+        if profile != "legacy":
+            offline_profile_ids.append(str(task.get("id") or f"task{i + 1}"))
+            continue
+        return AutomaticTodoSelection(
+            i, future_todo, tuple(dependency_ids), tuple(offline_profile_ids)
+        )
+    return AutomaticTodoSelection(
+        None, future_todo, tuple(dependency_ids), tuple(offline_profile_ids)
+    )
 
 
 def resolve_file(path_like: str, base: Path) -> Path:
@@ -741,7 +761,11 @@ def run_selected_task(
     runs_dir.mkdir(parents=True, exist_ok=True)
 
     tasks = read_tasks_jsonl(tasks_file)
-    idx = find_task_index(tasks, task_id) if task_id else find_next_todo(tasks)
+    idx = (
+        find_task_index(tasks, task_id)
+        if task_id
+        else select_automatic_legacy_todo(tasks, tasks_file, context=context).task_index
+    )
     if idx is None:
         msg = f"Task id not found: {task_id}" if task_id else "No TODO tasks."
         return RunResult(False, task_id, None, None, msg)

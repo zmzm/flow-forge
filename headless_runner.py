@@ -239,6 +239,7 @@ def run_batch(
     reason = "queue_empty"
     processed = 0
     blocked_dependency_ids: tuple[str, ...] = ()
+    offline_profile_ids: tuple[str, ...] = ()
 
     try:
         recovered = execution.recover() if execution else pr.recover_stale_running_tasks(tasks_file)
@@ -280,13 +281,20 @@ def run_batch(
             task = tasks[idx]
             selected_id = str(task.get("id") or f"task{idx + 1}")
         else:
-            selection = pr.select_automatic_legacy_todo(tasks, tasks_file, max_month)
+            selection = pr.select_automatic_legacy_todo(
+                tasks, tasks_file, max_month, context=context
+            )
+            for offline_id in selection.offline_profile_ids:
+                logger.info("Task %s skipped: offline workflow profile", offline_id)
             for dependency_id in selection.dependency_ids:
                 logger.info("Task %s skipped: unresolved platform dependencies", dependency_id)
             if selection.task_index is None:
                 if selection.dependency_ids:
                     reason = "pool_dependencies"
                     blocked_dependency_ids = selection.dependency_ids
+                elif selection.offline_profile_ids:
+                    reason = "offline_profiles"
+                    offline_profile_ids = selection.offline_profile_ids
                 elif selection.future_todo:
                     reason = "month_gated"
                 else:
@@ -431,6 +439,13 @@ def run_batch(
                 "message": message,
             }
         )
+    elif reason == "offline_profiles":
+        message = (
+            f"{len(set(offline_profile_ids))} TODO task(s) require the isolated offline pilot."
+        )
+        if not quiet:
+            print(message)
+        logger.info("Offline profiles on hold: %s", message)
     elif reason == "queue_empty":
         if not quiet:
             print("No TODO tasks.")

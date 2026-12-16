@@ -151,7 +151,9 @@ def preflight(
                     raise ValueError(f"Task id not found: {task_id}")
                 tasks = [tasks[index]]
             else:
-                selected = pr.select_automatic_legacy_todo(tasks, context.tasks_file, max_month)
+                selected = pr.select_automatic_legacy_todo(
+                    tasks, context.tasks_file, max_month, context=context
+                )
                 tasks = [tasks[selected.task_index]] if selected.task_index is not None else []
         for task in tasks:
             try:

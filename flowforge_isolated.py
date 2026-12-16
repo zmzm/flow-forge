@@ -23,7 +23,12 @@ from flowforge_execution import ConfigurationError, Execution, dispatch_runner_s
 from flowforge_fixture import FixtureRunner
 from flowforge_pool_identity import read_valid_identity
 from flowforge_pool_models import RunRef
-from flowforge_profile_selection import profile_binding, profile_epochs, selected_profile_id
+from flowforge_profile_selection import (
+    profile_binding,
+    profile_epochs,
+    repair_profile_binding,
+    selected_profile_id,
+)
 from flowforge_profiles import resolve_profile
 from flowforge_run_evidence import digest_mapping, read_regular, seal_result, verify_result
 from flowforge_run_workspace import IsolatedRunSpec, PilotReservation, prepare_run_workspace
@@ -78,7 +83,7 @@ def require_current_profile(
     current = profile_binding(context, row)
     repair = snapshot.get("kind") == "repair" and current["profile"]["profile_id"] != "legacy"
     if snapshot["profile_binding"] != current or (
-        repair and snapshot.get("repair_profile") != resolve_profile(repair=True).snapshot()
+        repair and snapshot.get("repair_binding") != repair_profile_binding(context, row)
     ):
         raise ConfigurationError("Workflow profile or bindings changed")
     steps = _implementation_steps(context, row, current, repair=repair)
@@ -216,7 +221,7 @@ def run_isolated(
             if repair is not None:
                 snapshot.update(kind="repair", **repair)
                 if selection["profile"]["profile_id"] != "legacy":
-                    snapshot["repair_profile"] = resolve_profile(repair=True).snapshot()
+                    snapshot["repair_binding"] = repair_profile_binding(context, row)
                 repair_path = input_path.with_name("repair.md")
                 repair_path.write_bytes(
                     read_regular(input_path) + b"\n" + json.dumps(repair, sort_keys=True).encode()
