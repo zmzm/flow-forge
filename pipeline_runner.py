@@ -347,16 +347,22 @@ def step_message(step_id: str, label: str, output_file: Path) -> str:
             f"- Save your output ONLY to the absolute path '{output_name}'.\n"
             f"After writing the file, briefly confirm that '{output_name}' was created."
         )
+    scoped_research = (
+        "Inspect relevant source and tests using only the tools and permissions already granted. "
+        "Reuse current investigation evidence; recheck critical, unclear, or stale findings.\n"
+    )
     if step_id == "grounded":
         return (
-            "Read ONLY the attached previous plan and produce a GROUNDED PLAN.\n"
+            "Use the attached previous plan as the starting point for the GROUNDED PLAN.\n"
+            f"{scoped_research}"
             "Hard requirements:\n"
             f"- Save your output ONLY to '{output_name}' at that absolute path.\n"
             f"After writing the file, briefly confirm that '{output_name}' was created."
         )
     if step_id == "execution":
         return (
-            "Read ONLY the attached previous plan and execute it in the repository.\n"
+            "Use the attached previous plan as the starting point for implementation.\n"
+            f"{scoped_research}"
             "Hard requirements:\n"
             f"- At the end, save a concise execution report ONLY to '{output_name}' at that absolute path.\n"
             "The execution report must include:\n"
