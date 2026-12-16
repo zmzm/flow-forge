@@ -117,6 +117,7 @@ class TaskPolicy:
     source_hash: str | None = None
     actor: str = ""
     reason: str = ""
+    profile_epoch: int = 0
 
     def __post_init__(self) -> None:
         if (
@@ -131,6 +132,8 @@ class TaskPolicy:
             raise ValueError("TaskPolicy.dependencies must be typed Dependencies")
         if self.profile is not None and not isinstance(self.profile, TaskProfile):
             raise ValueError("TaskPolicy.profile must be a TaskProfile or None")
+        if type(self.profile_epoch) is not int or self.profile_epoch < 0:
+            raise ValueError("TaskPolicy.profile_epoch must be a non-negative integer")
         if self.acceptance is not None and not isinstance(self.acceptance, TaskAcceptance):
             raise ValueError("TaskPolicy.acceptance must be a TaskAcceptance or None")
 
@@ -139,7 +142,7 @@ class TaskPolicy:
         if not isinstance(value, dict):
             raise ValueError("platform_policy pool must be an object")
         required = {"revision", "dependencies"}
-        optional = {"profile", "acceptance", "source_hash", "actor", "reason"}
+        optional = {"profile", "acceptance", "source_hash", "actor", "reason", "profile_epoch"}
         if not required <= set(value) or not set(value) <= required | optional:
             raise ValueError("invalid platform_policy fields")
         dependencies = tuple(models.Dependency.from_json(item) for item in value["dependencies"])
@@ -158,6 +161,7 @@ class TaskPolicy:
             source_hash=source_hash,
             actor=str(value.get("actor", "")),
             reason=str(value.get("reason", "")),
+            profile_epoch=value.get("profile_epoch", 0),
         )
 
     def to_json(self) -> dict[str, object]:
@@ -167,6 +171,8 @@ class TaskPolicy:
         }
         if self.profile is not None:
             result["profile"] = self.profile.to_json()
+        if self.profile_epoch:
+            result["profile_epoch"] = self.profile_epoch
         if self.acceptance is not None:
             result["acceptance"] = self.acceptance.to_json()
         if self.source_hash is not None:
@@ -180,12 +186,14 @@ class TaskPolicy:
             self.dependencies if isinstance(patch.dependencies, Unset) else patch.dependencies
         )
         profile = self.profile if isinstance(patch.profile, Unset) else patch.profile
-        semantic_changed = dependencies != self.dependencies or profile != self.profile
+        profile_changed = profile != self.profile
+        semantic_changed = dependencies != self.dependencies or profile_changed
         return dataclasses.replace(
             self,
             dependencies=dependencies,
             profile=profile,
-            revision=self.revision + 1 if semantic_changed else self.revision,
+            revision=self.revision + int(semantic_changed),
+            profile_epoch=self.profile_epoch + int(profile_changed),
             actor=actor,
             reason=reason,
         )
@@ -338,8 +346,19 @@ def _initial_policy(row: dict[str, object]) -> TaskPolicy:
     return TaskPolicy(source_hash=source_hash)
 
 
-def _encode_row_policy(row: dict[str, object], policy: TaskPolicy) -> dict[str, object]:
+def encode_row_policy(row: dict[str, object], policy: TaskPolicy) -> dict[str, object]:
     overrides = runner_config.decode_task_platform_policy(row).overrides
+    standalone = overrides.pop("profile", None)
+    if standalone is not None:
+        # The migration changes the policy schema, not the operator's choice.
+        # Preserve its epoch even when the last selection cleared an override.
+        selection = standalone["name"]
+        policy = dataclasses.replace(
+            policy,
+            profile=TaskProfile(selection) if selection is not None else None,
+            revision=max(policy.revision, standalone["epoch"] + 1),
+            profile_epoch=standalone["epoch"],
+        )
     return runner_config.encode_task_platform_policy(overrides, policy.to_json())
 
 
@@ -354,7 +373,7 @@ def _build_target_rows(
         local_id = str(row["id"])
         updated["platform_schema_version"] = 1
         updated["platform_task_ref"] = binding.task_ref(local_id).to_json()
-        updated["platform_policy"] = _encode_row_policy(row, _initial_policy(row))
+        updated["platform_policy"] = encode_row_policy(row, _initial_policy(row))
         history = updated.get("history", [])
         if isinstance(history, list):
             updated["history"] = [
@@ -1136,7 +1155,7 @@ def update_task_policy(
                         f"policy revision mismatch: is {policy.revision}, expected {expected_revision}",
                     )
                 updated = policy.apply_patch(patch, actor=actor, reason=reason)
-                tasks[index]["platform_policy"] = _encode_row_policy(tasks[index], updated)
+                tasks[index]["platform_policy"] = encode_row_policy(tasks[index], updated)
                 storage.write_tasks_jsonl(context.tasks_file, tasks)
                 return updated
     finally:

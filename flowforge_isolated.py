@@ -23,6 +23,13 @@ from flowforge_execution import ConfigurationError, Execution, dispatch_runner_s
 from flowforge_fixture import FixtureRunner
 from flowforge_pool_identity import read_valid_identity
 from flowforge_pool_models import RunRef
+from flowforge_profile_selection import (
+    profile_binding,
+    profile_epochs,
+    repair_profile_binding,
+    selected_profile_id,
+)
+from flowforge_profiles import resolve_profile
 from flowforge_run_evidence import digest_mapping, read_regular, seal_result, verify_result
 from flowforge_run_workspace import IsolatedRunSpec, PilotReservation, prepare_run_workspace
 from flowforge_runners import (
@@ -34,6 +41,56 @@ from flowforge_runners import (
     StepSnapshot,
 )
 from flowforge_storage import read_tasks_jsonl, require_legacy_admission
+
+
+def _implementation_steps(
+    context: RuntimeContext, row: dict[str, Any], selection: dict[str, Any], *, repair: bool
+) -> list[dict[str, Any]]:
+    """Only the fixed fixture runs here. FP-08 owns the separate review process."""
+    profile = selection["profile"]
+    selected = pr.task_run_step_ids(row)
+    if profile["profile_id"] != "legacy" and selected is not None:
+        raise ConfigurationError("run_steps cannot override a workflow profile")
+    if profile["profile_id"] == "legacy":
+        steps = pr.read_step_configs(context.workflow_path(row))
+        if selected is not None:
+            if set(selected) - {step["id"] for step in steps}:
+                raise ConfigurationError("Isolated task names an unknown workflow step")
+            steps = [step for step in steps if step["id"] in selected]
+        return [dict(step) for step in steps]
+    if repair:
+        profile = resolve_profile(repair=True).snapshot()
+    ids = profile["steps"]
+    if len(ids) < 2 or ids[-1] != "review" or "review" in ids[:-1]:
+        raise ConfigurationError("Workflow requires a separate final review")
+    source = "repair.md" if repair else "task.md"
+    contracts = []
+    for step_id in ids[:-1]:
+        output = f"{step_id}.md"
+        contracts.append({"id": step_id, "input": source, "output": output})
+        source = output
+    return contracts
+
+
+def require_current_profile(
+    context: RuntimeContext, row: dict[str, Any], snapshot: dict[str, Any]
+) -> None:
+    """An old result must not silently acquire a new profile or instruction set."""
+    if "profile_binding" not in snapshot:
+        if selected_profile_id(context, row) == "legacy" and profile_epochs(context, row) == (0, 0):
+            return
+        raise ConfigurationError("Isolated result predates workflow selection")
+    current = profile_binding(context, row)
+    repair = snapshot.get("kind") == "repair" and current["profile"]["profile_id"] != "legacy"
+    if snapshot["profile_binding"] != current or (
+        repair and snapshot.get("repair_binding") != repair_profile_binding(context, row)
+    ):
+        raise ConfigurationError("Workflow profile or bindings changed")
+    steps = _implementation_steps(context, row, current, repair=repair)
+    if snapshot["step_ids"] != [step["id"] for step in steps] or snapshot[
+        "workflow_digest"
+    ] != digest_mapping({"steps": steps}):
+        raise ConfigurationError("Workflow step contracts changed")
 
 
 def run_isolated(
@@ -69,6 +126,7 @@ def run_isolated(
                     or snapshot.get("expected_base_revision") != spec.expected_base_commit
                 ):
                     raise ConfigurationError("Isolated request ID conflicts with existing history")
+                require_current_profile(context, row, snapshot)
                 projection = project_runner_history(
                     entry, queue=context.tasks_file, task_id=spec.task_id, request_id=request_id
                 )
@@ -121,12 +179,8 @@ def run_isolated(
                 repair = repair_input(context, spec.task_id, spec.repair_review)
             elif row.get("status") not in {"todo", "failed"}:
                 raise ConfigurationError("Isolated pilot requires a todo or failed task")
-            steps = pr.read_step_configs(context.workflow_path(row))
-            selected = pr.task_run_step_ids(row)
-            if selected is not None:
-                if set(selected) - {step["id"] for step in steps}:
-                    raise ConfigurationError("Isolated task names an unknown workflow step")
-                steps = [step for step in steps if step["id"] in selected]
+            selection = profile_binding(context, row)
+            steps = _implementation_steps(context, row, selection, repair=repair is not None)
             if not steps:
                 raise ConfigurationError("Isolated task has no workflow steps")
             workspace = prepare_run_workspace(
@@ -158,6 +212,7 @@ def run_isolated(
                 "scope_digest": digest_mapping({"mode": "offline_fixture", "network": False}),
                 "criteria_digest": digest_mapping({"checks": ["exit", "outputs", "cleanup"]}),
                 "input_sha256": source_digest,
+                "profile_binding": selection,
                 "workflow_digest": digest_mapping({"steps": steps}),
                 "fixture_mode": spec.fixture_mode,
                 "time_limit": spec.timeout,
@@ -165,6 +220,8 @@ def run_isolated(
             }
             if repair is not None:
                 snapshot.update(kind="repair", **repair)
+                if selection["profile"]["profile_id"] != "legacy":
+                    snapshot["repair_binding"] = repair_profile_binding(context, row)
                 repair_path = input_path.with_name("repair.md")
                 repair_path.write_bytes(
                     read_regular(input_path) + b"\n" + json.dumps(repair, sort_keys=True).encode()

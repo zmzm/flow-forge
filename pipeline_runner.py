@@ -225,18 +225,26 @@ class AutomaticTodoSelection(NamedTuple):
     task_index: int | None
     future_todo: bool
     dependency_ids: tuple[str, ...]
+    offline_profile_ids: tuple[str, ...] = ()
 
 
 def select_automatic_legacy_todo(
-    tasks: list[dict[str, Any]], tasks_file: Path, max_month: int | None = None
+    tasks: list[dict[str, Any]],
+    tasks_file: Path,
+    max_month: int | None = None,
+    *,
+    context: RuntimeContext | None = None,
 ) -> AutomaticTodoSelection:
     """Select the first legacy-admissible TODO row, sharing admission policy.
 
     Month-gated future rows are recorded but not selected. Pool rows with
-    unresolved dependencies or Trello intake are skipped; any other
+    unresolved dependencies, Trello intake and offline profiles are skipped; any other
     admission failure (invalid policy or import fence) raises.
     """
+    from flowforge_profile_selection import selected_profile_id, task_profile_override
+
     dependency_ids: list[str] = []
+    offline_profile_ids: list[str] = []
     future_todo = False
     for i, task in enumerate(tasks):
         if task.get("status", "todo") != "todo":
@@ -254,8 +262,20 @@ def select_automatic_legacy_todo(
                 raise
             dependency_ids.append(str(task.get("id") or f"task{i + 1}"))
             continue
-        return AutomaticTodoSelection(i, future_todo, tuple(dependency_ids))
-    return AutomaticTodoSelection(None, future_todo, tuple(dependency_ids))
+        profile = (
+            selected_profile_id(context, task)
+            if context is not None and not context.legacy
+            else task_profile_override(task) or "legacy"
+        )
+        if profile != "legacy":
+            offline_profile_ids.append(str(task.get("id") or f"task{i + 1}"))
+            continue
+        return AutomaticTodoSelection(
+            i, future_todo, tuple(dependency_ids), tuple(offline_profile_ids)
+        )
+    return AutomaticTodoSelection(
+        None, future_todo, tuple(dependency_ids), tuple(offline_profile_ids)
+    )
 
 
 def resolve_file(path_like: str, base: Path) -> Path:
@@ -463,6 +483,16 @@ def build_pipeline_steps(
         effective_catalog = validate_agents(context, agents.values())
     input_file = task_file
     revision = file_hash(task_file)
+    if context is not None and not context.legacy:
+        from flowforge_profile_selection import effective_profile, profile_epochs
+
+        epochs = profile_epochs(context, task)
+        if any(epochs):
+            # An explicit policy transition must not revive an older checkpoint
+            # even if the operator switches back to the original profile name.
+            profile = effective_profile(context, task)
+            selection = json.dumps({"profile": profile.digest, "epochs": epochs}, sort_keys=True)
+            revision = hashlib.sha256((revision + selection).encode()).hexdigest()
     steps: list[dict[str, Any]] = []
     for step in step_configs:
         step_id = step["id"]
@@ -697,6 +727,17 @@ def _request_timeout(context) -> float | None:
     return None
 
 
+def require_live_workflow(context: Any, task: dict[str, Any]) -> None:
+    from flowforge_profile_selection import selected_profile_id
+
+    profile_id = selected_profile_id(context, task)
+    if profile_id != "legacy":
+        raise ValueError(
+            f"Workflow profile '{profile_id}' requires the isolated offline pilot "
+            "and separate review; live dispatch is unavailable"
+        )
+
+
 def run_selected_task(
     task_id: str | None = None,
     callback: EventCallback = None,
@@ -720,7 +761,11 @@ def run_selected_task(
     runs_dir.mkdir(parents=True, exist_ok=True)
 
     tasks = read_tasks_jsonl(tasks_file)
-    idx = find_task_index(tasks, task_id) if task_id else find_next_todo(tasks)
+    idx = (
+        find_task_index(tasks, task_id)
+        if task_id
+        else select_automatic_legacy_todo(tasks, tasks_file, context=context).task_index
+    )
     if idx is None:
         msg = f"Task id not found: {task_id}" if task_id else "No TODO tasks."
         return RunResult(False, task_id, None, None, msg)
@@ -751,6 +796,7 @@ def run_selected_task(
     if task.get("source_changed"):
         raise ValueError(f"Task source changed; explicitly reset before running: {selected_id}")
     require_legacy_admission(tasks_file, task)
+    require_live_workflow(context, task)
     all_steps = build_pipeline_steps(
         task=task,
         task_file=task_file,

@@ -73,6 +73,15 @@ def dispatch_runner_step(
     if index is None:
         raise ConfigurationError(f"Task no longer exists: {request.ref.task_id}")
     require_legacy_admission(context.tasks_file, rows[index])
+    if isolated_snapshot is None:
+        pr.require_live_workflow(context, rows[index])
+    else:
+        from flowforge_fixture import FixtureRunner
+        from flowforge_isolated import require_current_profile
+
+        if not isinstance(runner, FixtureRunner):
+            raise ConfigurationError("Isolated dispatch requires the offline fixture")
+        require_current_profile(context, rows[index], isolated_snapshot)
     report = runner.preflight(request)
     if not report.available:
         raise ConfigurationError("; ".join(report.reasons) or "Runner unavailable")
@@ -142,11 +151,14 @@ def preflight(
                     raise ValueError(f"Task id not found: {task_id}")
                 tasks = [tasks[index]]
             else:
-                selected = pr.select_automatic_legacy_todo(tasks, context.tasks_file, max_month)
+                selected = pr.select_automatic_legacy_todo(
+                    tasks, context.tasks_file, max_month, context=context
+                )
                 tasks = [tasks[selected.task_index]] if selected.task_index is not None else []
         for task in tasks:
             try:
                 require_legacy_admission(context.tasks_file, task)
+                pr.require_live_workflow(context, task)
             except ValueError as exc:
                 issues.append(f"{task['id']}: {exc}")
             path = pr.resolve_file(task["task_file"], context.workspace)
@@ -240,6 +252,7 @@ class Execution:
             if index is None:
                 raise ValueError(f"Task id not found: {task_id}")
             require_legacy_admission(self.context.tasks_file, rows[index])
+            pr.require_live_workflow(self.context, rows[index])
             assert_dispatch_allowed(self.context, task_id, lease=self._require_open())
         except (OSError, ValueError) as exc:
             raise ConfigurationError(str(exc)) from exc
