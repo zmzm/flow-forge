@@ -133,6 +133,17 @@ def parser():
             cmd.add_argument("name", choices=(*PROFILE_IDS, "inherit"))
         if action == "fixture-run":
             cmd.add_argument("--request-id", required=True, help="Unique operator request UUID")
+    delegation = sub.add_parser("delegation", help="Plan or audit bounded offline delegation")
+    delegation_actions = delegation.add_subparsers(dest="action", required=True)
+    for action in ("plan", "audit"):
+        cmd = delegation_actions.add_parser(action)
+        cmd.add_argument("--project", required=True)
+        cmd.add_argument("--task-id", required=True)
+        cmd.add_argument("--from-file", type=Path, required=True)
+        cmd.add_argument("--reuse-from", type=Path)
+        if action == "audit":
+            cmd.add_argument("--report", type=Path, required=True)
+        output_option(cmd)
     runner = sub.add_parser("runner", help="Inspect runner availability for a selected project")
     runners = runner.add_subparsers(dest="action", required=True)
     for action in ("list", "show"):
@@ -306,6 +317,26 @@ def dispatch(args, allow_legacy=False):
 
     if args.command == "profile":
         return _dispatch_profile(args)
+
+    if args.command == "delegation":
+        from flowforge_delegation_evidence import (
+            audit_delegation,
+            preview_delegation,
+            read_document,
+            read_task,
+        )
+
+        delegation_context = resolve_context(args.project)
+        row = read_task(delegation_context, args.task_id)
+        request = read_document(args.from_file)
+        previous = read_document(args.reuse_from) if args.reuse_from else None
+        if args.action == "audit":
+            result = audit_delegation(
+                delegation_context, row, request, read_document(args.report), previous
+            )
+        else:
+            result = preview_delegation(delegation_context, row, request, previous)
+        return result, 0, delegation_context
 
     if args.command == "trello":
         return _dispatch_trello(args)
