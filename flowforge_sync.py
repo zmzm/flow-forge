@@ -106,10 +106,8 @@ def plan_sync(context) -> tuple[list[dict[str, Any]], SyncReport]:
                 raise ValueError("Platform queue row is missing a task reference")
             row["platform_schema_version"] = 1
             row["platform_task_ref"] = binding.task_ref(str(row["id"])).to_json()
-            overrides = runner_config.decode_task_platform_policy(row).overrides
-            row["platform_policy"] = runner_config.encode_task_platform_policy(
-                overrides,
-                migration.TaskPolicy(source_hash=str(source["source_hash"])).to_json(),
+            row["platform_policy"] = migration.encode_row_policy(
+                row, migration.TaskPolicy(source_hash=str(source["source_hash"]))
             )
         if row.get("source_missing"):
             report["restored"].append(row["id"])

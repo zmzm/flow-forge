@@ -16,7 +16,7 @@ from uuid import UUID, uuid4
 from flowforge_attempts import project_runner_history
 from flowforge_config import RuntimeContext, state_home
 from flowforge_execution import Execution
-from flowforge_isolated import _reservation_root
+from flowforge_isolated import _reservation_root, require_current_profile
 from flowforge_pool_identity import read_valid_identity
 from flowforge_pool_models import RunRef
 from flowforge_run_evidence import digest_mapping, read_regular, verify_result
@@ -68,6 +68,7 @@ def _target(context: RuntimeContext, task_id: str) -> tuple[Record, Record]:
     evidence = entry.get("result_evidence")
     if not isinstance(snapshot, dict) or not verify_result(evidence, snapshot):
         raise ValueError("Missing or invalid isolated evidence")
+    require_current_profile(context, row, snapshot)
     projection = project_runner_history(
         entry, queue=context.tasks_file, task_id=task_id, request_id=entry["request_id"]
     )

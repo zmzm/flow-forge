@@ -80,7 +80,7 @@ jobs:
           import unittest
 
           suite = unittest.defaultTestLoader.loadTestsFromNames(
-              ("tests.test_run_isolation", "tests.test_review")
+              ("tests.test_run_isolation", "tests.test_review", "tests.test_profile_execution")
           )
           result = unittest.TextTestRunner(verbosity=2).run(suite)
           if result.skipped:

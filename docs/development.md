@@ -125,3 +125,35 @@ run artifacts out of commits.
 New Execution reports must follow the [completion contract](execution-completion.md).
 Its runtime header is separate from the stable workflow fingerprint; see that document
 for checkpoint compatibility, agent coordination and failure semantics.
+
+### Manual workflow profiles (FP-17)
+
+Existing projects keep their named workflow and original behavior under
+`legacy`. Select a default for a registered project, or override it for one
+task. Selection changes configuration only and never starts a run.
+
+```sh
+./flowforge profile list
+./flowforge profile set --project demo standard
+./flowforge profile set --project demo --task-id t1 small-fix
+./flowforge profile show --project demo --task-id t1 --json
+./flowforge profile set --project demo --task-id t1 inherit
+```
+
+The task screen uses `p` for the task override and `w` for the project default.
+Confirm to save; Escape leaves the selection unchanged. Effective steps and
+configured bindings are shown before dispatch. `small-fix` uses source →
+quick fix, `standard` starts with grounded planning, and `full` includes
+concept planning. Each new profile requires separate review and explicit
+acceptance, not a review artifact produced by its own implementation.
+`repair` can only be derived from a current FP-08 return or findings.
+
+New profiles use the existing isolated **offline** pilot and need a registered
+project identity, a test checkout and Bubblewrap on Linux:
+`./flowforge profile fixture-run --project demo --task-id t1 --request-id UUID`.
+Use the UUID and exact artifacts with the existing [review commands](review.md).
+The native provider dispatch path rejects non-legacy profiles rather than
+silently skipping review; live model and Trello acceptance are not covered here.
+Changing the selected profile, configured bindings or their input digests makes
+old isolated results ineligible for a new acceptance. Existing native legacy
+checkpoints are unchanged; new fixture attempts do not reuse that state.

@@ -17,8 +17,19 @@ from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
-from textual.widgets import Button, DataTable, Footer, Header, Input, RichLog, Static, TextArea
+from textual.widgets import (
+    Button,
+    DataTable,
+    Footer,
+    Header,
+    Input,
+    OptionList,
+    RichLog,
+    Static,
+    TextArea,
+)
 
+import flowforge_profile_selection as profiles
 import pipeline_runner as runner
 from flowforge_cli import ui_main as main
 from flowforge_config import RuntimeContext
@@ -127,6 +138,13 @@ def read_tasks(path: Path) -> list[dict[str, Any]]:
 
 
 def fmt_agents(task: dict[str, Any], context=None) -> str:
+    if context and not context.legacy:
+        try:
+            profile = profiles.selected_profile_id(context, task)
+        except (OSError, ValueError):
+            return "Invalid profile"
+        if profile != "legacy":
+            return f"{profile} (offline)"
     step_configs = context.steps(task) if context else runner.read_step_configs()
     agents = runner.task_agents(task, step_configs)
     return ", ".join(agents.get(step["id"], "Codex") for step in step_configs)
@@ -474,6 +492,90 @@ class EditStepsConfigScreen(ModalScreen[list[StepConfig] | None]):
         editor.text = json.dumps({"steps": steps}, ensure_ascii=False, indent=2)
 
 
+def _profile_bindings(profile: dict[str, Any]) -> list[str]:
+    return [
+        f"{step['id']}: {step['role']} · {step['runner'] or '-'} / {step['agent'] or '-'}"
+        f" · model: {step['model'] or 'unknown'}"
+        for step in profile["steps"]
+    ]
+
+
+class ProfileScreen(ModalScreen[RuntimeContext | None]):
+    DEFAULT_CSS = """
+    ProfileScreen { align: center middle; background: $background 80%; }
+    ProfileScreen #profile_dialog { width: 94%; max-width: 100; height: 90%;
+        border: round $accent; padding: 0 1; background: $surface; }
+    ProfileScreen OptionList { height: auto; max-height: 50%; }
+    ProfileScreen #profile_error { color: $error; }
+    """
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def __init__(self, context: RuntimeContext, task: dict[str, Any] | None) -> None:
+        super().__init__()
+        self.context = context
+        self.profile_task = task
+        current = profiles.describe_profile(context, task)
+        self.default = current["project_default"] or "legacy"
+        self.override = current["task_override"]
+        self.choices: list[str | None] = list(profiles.PROFILE_NAMES)
+        if task is not None:
+            self.choices.insert(0, None)
+
+    def compose(self) -> ComposeResult:
+        heading = f"Project {self.context.project_id} · default: {self.default}"
+        if self.profile_task is not None:
+            heading += f"\nTask {self.profile_task['id']} · override: {self.override or 'inherit'}"
+        with Vertical(id="profile_dialog"):
+            yield Static(heading, markup=False)
+            yield OptionList(*(Text(name or f"Inherit ({self.default})") for name in self.choices))
+            yield Static("↑/↓ preview · Enter save without running · Esc cancel")
+            yield Static("", id="profile_error", markup=False)
+            with VerticalScroll():
+                yield Static("", id="profile_preview", markup=False)
+
+    def on_mount(self) -> None:
+        options = self.query_one(OptionList)
+        options.highlighted = self.choices.index(
+            self.override if self.profile_task is not None else self.default
+        )
+        options.focus()
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        self.query_one("#profile_error", Static).update("")
+        try:
+            preview = profiles.describe_profile(
+                self.context, self.profile_task, selection=self.choices[event.option_index]
+            )
+            chain = " → ".join(step["id"] for step in preview["steps"])
+            lines = [f"{preview['name']} ({preview['source']}): {chain}"]
+            if preview["name"] != "legacy":
+                lines.append("Offline fixture only · configured templates below, not live agents")
+            lines.extend(_profile_bindings(preview))
+            text = "\n".join(lines)
+        except (OSError, ValueError, RuntimeError) as exc:
+            text = f"Preview unavailable: {exc}"
+        self.query_one("#profile_preview", Static).update(text)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        selection = self.choices[event.option_index]
+        try:
+            if self.profile_task is None:
+                assert selection is not None
+                context = profiles.set_project_profile(self.context, selection)
+            else:
+                profiles.set_task_profile(
+                    self.context, self.profile_task["id"], selection, expected_profile=self.override
+                )
+                context = self.context
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.query_one("#profile_error", Static).update(str(exc))
+            return
+        self.dismiss(context)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class ProjectTasksScreen(Screen):
     DEFAULT_CSS = """
     Screen {
@@ -569,6 +671,8 @@ class ProjectTasksScreen(Screen):
         ("s", "stop_run", "Stop"),
         ("e", "edit_selected", "Edit"),
         ("g", "edit_steps_config", "Config"),
+        ("w", "project_profile", "Project profile"),
+        ("p", "task_profile", "Task profile"),
         ("c", "clear_events", "Clear Feed"),
     ]
 
@@ -666,6 +770,11 @@ class ProjectTasksScreen(Screen):
             return
 
         try:
+            if profiles.selected_profile_id(self.context, task) != "legacy":
+                self._set_status(
+                    "Profile requires the isolated offline pilot; live Run unavailable"
+                )
+                return
             step_configs = self.context.steps(task)
             runner.task_agents(task, step_configs)
         except (OSError, ValueError, RuntimeError) as exc:
@@ -749,6 +858,34 @@ class ProjectTasksScreen(Screen):
             self._set_status(str(exc))
             return
         self.app.push_screen(EditTaskScreen(task, self.context), self._on_edit_done)
+
+    def action_project_profile(self) -> None:
+        self._choose_profile(None)
+
+    def action_task_profile(self) -> None:
+        task = self._selected_task()
+        if task is None:
+            self._set_status("No task selected")
+            return
+        self._choose_profile(task)
+
+    def _choose_profile(self, task: dict[str, Any] | None) -> None:
+        if self.context.legacy:
+            self._set_status("Profiles require a registered project")
+            return
+        if self.runner_active:
+            self._set_status("Run active; wait before changing profiles")
+            return
+        try:
+            self.app.push_screen(ProfileScreen(self.context, task), self._on_profile_done)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._set_status(str(exc))
+
+    def _on_profile_done(self, context: RuntimeContext | None) -> None:
+        if context is not None:
+            self.context = context
+            self._load_and_render()
+            self._set_status("Profile saved; no run started")
 
     def action_edit_steps_config(self) -> None:
         if self.runner_active:
@@ -1059,9 +1196,10 @@ class ProjectTasksScreen(Screen):
                 escape(self.read_error or "No tasks in current filter")
             )
 
+        profile_keys = "" if self.context.legacy else " | w project profile, p task profile"
         self.query_one("#toolbar", Static).update(
             f"[b]{escape(self.context.project_id)}[/b] | filter: [cyan]{status_filter}[/cyan] "
-            f"| total: {len(self.tasks)} | shown: {len(self.visible_tasks)} | keys: e edit task, g config, r run, s stop"
+            f"| total: {len(self.tasks)} | shown: {len(self.visible_tasks)} | keys: e edit task, g config, r run, s stop{profile_keys}"
         )
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
@@ -1110,8 +1248,21 @@ class ProjectTasksScreen(Screen):
             outputs_lines.append("[dim]-[/dim]")
 
         agents_lines: list[str] = []
+        profile_summary = ""
+        agents_heading = "AGENTS"
         try:
             step_configs = self.context.steps(task)
+            if not self.context.legacy:
+                profile = profiles.describe_profile(self.context, task)
+                chain = " → ".join(step["id"] for step in profile["steps"])
+                profile_summary = escape(
+                    f"Project: {profile['project_default'] or 'legacy'} · Override: {profile['task_override'] or 'inherit'}\n"
+                    f"Effective: {profile['name']} ({profile['source']}) · {chain}\n"
+                )
+                if profile["name"] != "legacy":
+                    agents_heading = "CONFIGURED TEMPLATES (offline fixture only)"
+                    agents_lines.extend(escape(line) for line in _profile_bindings(profile))
+                    step_configs = []
             run_steps = runner.task_run_step_ids(task)
             run_step_set = set(run_steps or [])
             reports: dict[str, RunnerReport] = {}
@@ -1152,7 +1303,8 @@ class ProjectTasksScreen(Screen):
             f"[#8ec5ff][b]ID[/b][/#8ec5ff]: [white]{escape(str(task.get('id', '-')))}[/white]\n"
             f"[#8ec5ff][b]STATUS[/b][/#8ec5ff]: [{st_color}]{escape(raw_status)}[/{st_color}]\n"
             f"[#8ec5ff][b]TASK FILE[/b][/#8ec5ff]: [#d7e4f2]{escape(str(task.get('task_file', '-')))}[/#d7e4f2]\n"
-            "\n[#8ec5ff][b]AGENTS[/b][/#8ec5ff]:\n" + "\n".join(agents_lines) + "\n\n"
+            f"{profile_summary}"
+            f"\n[#8ec5ff][b]{agents_heading}[/b][/#8ec5ff]:\n" + "\n".join(agents_lines) + "\n\n"
             f"[#8ec5ff][b]SESSION[/b][/#8ec5ff]: [#e3c8ff]{escape(str(task.get('session_id', '-')))}[/#e3c8ff]\n"
             f"[#8ec5ff][b]LAST LOG[/b][/#8ec5ff]: [#ffdca8]{escape(str(task.get('last_run_log', '-')))}[/#ffdca8]\n"
             "\n[#8ec5ff][b]OUTPUTS[/b][/#8ec5ff]:\n" + "\n".join(outputs_lines)

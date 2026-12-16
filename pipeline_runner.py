@@ -463,6 +463,16 @@ def build_pipeline_steps(
         effective_catalog = validate_agents(context, agents.values())
     input_file = task_file
     revision = file_hash(task_file)
+    if context is not None and not context.legacy:
+        from flowforge_profile_selection import effective_profile, profile_epochs
+
+        epochs = profile_epochs(context, task)
+        if any(epochs):
+            # An explicit policy transition must not revive an older checkpoint
+            # even if the operator switches back to the original profile name.
+            profile = effective_profile(context, task)
+            selection = json.dumps({"profile": profile.digest, "epochs": epochs}, sort_keys=True)
+            revision = hashlib.sha256((revision + selection).encode()).hexdigest()
     steps: list[dict[str, Any]] = []
     for step in step_configs:
         step_id = step["id"]
@@ -697,6 +707,17 @@ def _request_timeout(context) -> float | None:
     return None
 
 
+def require_live_workflow(context: Any, task: dict[str, Any]) -> None:
+    from flowforge_profile_selection import selected_profile_id
+
+    profile_id = selected_profile_id(context, task)
+    if profile_id != "legacy":
+        raise ValueError(
+            f"Workflow profile '{profile_id}' requires the isolated offline pilot "
+            "and separate review; live dispatch is unavailable"
+        )
+
+
 def run_selected_task(
     task_id: str | None = None,
     callback: EventCallback = None,
@@ -751,6 +772,7 @@ def run_selected_task(
     if task.get("source_changed"):
         raise ValueError(f"Task source changed; explicitly reset before running: {selected_id}")
     require_legacy_admission(tasks_file, task)
+    require_live_workflow(context, task)
     all_steps = build_pipeline_steps(
         task=task,
         task_file=task_file,

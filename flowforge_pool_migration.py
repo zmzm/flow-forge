@@ -338,8 +338,18 @@ def _initial_policy(row: dict[str, object]) -> TaskPolicy:
     return TaskPolicy(source_hash=source_hash)
 
 
-def _encode_row_policy(row: dict[str, object], policy: TaskPolicy) -> dict[str, object]:
+def encode_row_policy(row: dict[str, object], policy: TaskPolicy) -> dict[str, object]:
     overrides = runner_config.decode_task_platform_policy(row).overrides
+    standalone = overrides.pop("profile", None)
+    if standalone is not None:
+        # Promote the standalone selection to the canonical pool policy without
+        # reviving evidence bound to a pre-migration version.
+        selection = standalone["name"]
+        policy = dataclasses.replace(
+            policy,
+            profile=TaskProfile(selection) if selection is not None else None,
+            revision=max(policy.revision, standalone["epoch"] + 1),
+        )
     return runner_config.encode_task_platform_policy(overrides, policy.to_json())
 
 
@@ -354,7 +364,7 @@ def _build_target_rows(
         local_id = str(row["id"])
         updated["platform_schema_version"] = 1
         updated["platform_task_ref"] = binding.task_ref(local_id).to_json()
-        updated["platform_policy"] = _encode_row_policy(row, _initial_policy(row))
+        updated["platform_policy"] = encode_row_policy(row, _initial_policy(row))
         history = updated.get("history", [])
         if isinstance(history, list):
             updated["history"] = [
@@ -1136,7 +1146,7 @@ def update_task_policy(
                         f"policy revision mismatch: is {policy.revision}, expected {expected_revision}",
                     )
                 updated = policy.apply_patch(patch, actor=actor, reason=reason)
-                tasks[index]["platform_policy"] = _encode_row_policy(tasks[index], updated)
+                tasks[index]["platform_policy"] = encode_row_policy(tasks[index], updated)
                 storage.write_tasks_jsonl(context.tasks_file, tasks)
                 return updated
     finally:

@@ -120,6 +120,8 @@ class RuntimeContext:
     codex_home: Path | None = None
     codex_source: str = "default"
     codex_home_source: str = "project"
+    workflow_profile: str | None = None
+    workflow_profile_revision: int = 0
 
     def workflow_path(self, task: dict | None = None) -> Path:
         selected = self.workflow_override or (task or {}).get("workflow")
@@ -158,6 +160,7 @@ class RuntimeContext:
             "artifacts_dir",
             "workflow",
             "workflow_file",
+            "workflow_profile",
             "agents_dir",
             "project_agents",
             "step_timeout",
@@ -261,6 +264,14 @@ def resolve_context(
     if max_tasks < 1 or max_runtime < 0:
         raise ValueError("max_tasks must be >= 1 and max_runtime >= 0")
     identifier(str(values.get("workflow", "default")))
+    from flowforge_profiles import validate_profile
+
+    profile = values.get("workflow_profile")
+    if profile is not None:
+        profile = validate_profile(profile)
+    profile_revision = values.get("workflow_profile_revision", 0)
+    if type(profile_revision) is not int or profile_revision < 0:
+        raise ValueError("workflow_profile_revision must be a non-negative integer")
     agent_paths = values.get("agent_paths", {})
     if not isinstance(agent_paths, dict) or any(
         not isinstance(k, str) or not k or not isinstance(v, str) for k, v in agent_paths.items()
@@ -284,6 +295,8 @@ def resolve_context(
         workflow=str(values.get("workflow", "default")),
         workflow_file=values.get("workflow_file"),
         workflow_override=values.get("workflow_override"),
+        workflow_profile=profile,
+        workflow_profile_revision=profile_revision,
         agents_dir=values.get("agents_dir", root / "library"),
         project_agents=values.get("project_agents", False),
         agent_paths=agent_paths,

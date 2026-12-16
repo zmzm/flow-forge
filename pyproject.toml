@@ -22,6 +22,8 @@ files = [
     "flowforge_inspection.py",
     "flowforge_models.py",
     "flowforge_opencode.py",
+    "flowforge_profile_selection.py",
+    "flowforge_profiles.py",
     "flowforge_status.py",
     "flowforge_storage.py",
     "flowforge_sync.py",

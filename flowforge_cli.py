@@ -119,6 +119,20 @@ def parser():
         if name == "save":
             cmd.add_argument("--from-file", required=True, type=Path)
             cmd.add_argument("--replace", action="store_true")
+    from flowforge_profiles import PROFILE_IDS
+
+    profile = sub.add_parser("profile", help="Inspect or select a manual workflow profile")
+    profiles = profile.add_subparsers(dest="action", required=True)
+    for action in ("list", "show", "set", "fixture-run"):
+        cmd = profiles.add_parser(action)
+        output_option(cmd)
+        if action != "list":
+            cmd.add_argument("--project", required=True)
+            cmd.add_argument("--task-id", required=action == "fixture-run")
+        if action == "set":
+            cmd.add_argument("name", choices=(*PROFILE_IDS, "inherit"))
+        if action == "fixture-run":
+            cmd.add_argument("--request-id", required=True, help="Unique operator request UUID")
     runner = sub.add_parser("runner", help="Inspect runner availability for a selected project")
     runners = runner.add_subparsers(dest="action", required=True)
     for action in ("list", "show"):
@@ -290,6 +304,9 @@ def dispatch(args, allow_legacy=False):
         )
         return result, int(failed), review_context
 
+    if args.command == "profile":
+        return _dispatch_profile(args)
+
     if args.command == "trello":
         return _dispatch_trello(args)
 
@@ -436,6 +453,44 @@ def dispatch(args, allow_legacy=False):
         return status(context, args.db), 0, context
     result, code = execute(args, context)
     return result, code, context
+
+
+def _dispatch_profile(args: argparse.Namespace) -> tuple[dict, int, RuntimeContext | None]:
+    from flowforge_profile_selection import (
+        PROFILE_NAMES,
+        describe_profile,
+        read_task,
+        set_project_profile,
+        set_task_profile,
+        task_profile_override,
+    )
+    from flowforge_profiles import resolve_profile
+    from flowforge_run_workspace import IsolatedRunSpec
+
+    if args.action == "list":
+        return {"profiles": [resolve_profile(name).snapshot() for name in PROFILE_NAMES]}, 0, None
+
+    context = resolve_context(args.project)
+    task = read_task(context, args.task_id) if args.task_id else None
+    if args.action == "set":
+        if task is None:
+            if args.name == "inherit":
+                raise ValueError("inherit applies only to task overrides")
+            context = set_project_profile(context, args.name)
+        else:
+            previous = task_profile_override(task)
+            task = set_task_profile(
+                context,
+                args.task_id,
+                None if args.name == "inherit" else args.name,
+                expected_profile=previous,
+            )
+    if args.action == "fixture-run":
+        report = Execution.run_isolated(
+            context, IsolatedRunSpec(args.task_id, request_id=args.request_id)
+        )
+        return report, 0 if report.get("ok") else 1, context
+    return {"profile": describe_profile(context, task)}, 0, context
 
 
 def _dispatch_trello(args: argparse.Namespace) -> tuple[dict, int, RuntimeContext | None]:

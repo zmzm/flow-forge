@@ -33,6 +33,7 @@ TASK_OVERRIDE_KEYS = {
     "agents",
     "instructions",
     "config",
+    "profile",
 }
 
 
@@ -84,6 +85,20 @@ def decode_task_platform_policy(task: Mapping[str, Any]) -> TaskPlatformPolicy:
         raise ValueError(f"Unsupported platform policy overrides: {', '.join(sorted(unknown))}")
 
     result = dict(overrides)
+    if "profile" in result:
+        from flowforge_profiles import validate_profile
+
+        selection = result["profile"]
+        if (
+            not isinstance(selection, dict)
+            or set(selection) != {"name", "epoch"}
+            or type(selection["epoch"]) is not int
+            or selection["epoch"] < 1
+            or pool is not None
+        ):
+            raise ValueError("Invalid standalone workflow profile selection")
+        if selection["name"] is not None:
+            validate_profile(selection["name"])
     if "runner" in result:
         runner = _nonempty(result["runner"], "platform policy runner")
         if runner not in SUPPORTED_RUNNERS:
