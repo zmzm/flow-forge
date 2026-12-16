@@ -13,6 +13,7 @@ files = [
     "flowforge_cli.py",
     "flowforge_codex.py",
     "flowforge_config.py",
+    "flowforge_coordinator.py",
     "flowforge_delegation.py",
     "flowforge_delegation_evidence.py",
     "flowforge_execution.py",
