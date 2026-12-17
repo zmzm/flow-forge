@@ -93,7 +93,7 @@ python3 /opt/flowforge/tasks-ui.py --project website
 
 | Command | Initial screen |
 | --- | --- |
-| `flowforge ui` | Projects list, with an explicit empty state if nothing is registered |
+| `flowforge ui` | Projects: setup instructions for an empty registry, a card for one readable project, or a filterable list |
 | `flowforge ui --project NAME` | Selected project's tasks |
 | `flowforge ui --project-config FILE` | Explicit config's tasks, even without registration |
 | `python3 tasks-ui.py` | Legacy tasks using PROJECT_DIR/TASKS_FILE and the existing dotenv rules |
@@ -105,7 +105,8 @@ never carry into other projects. This interactive command does not offer `--json
 existing machine-readable commands retain their versioned envelopes.
 
 Use arrows and Enter to open Projects and a task screen, Esc to return, `?` for
-help, and `u` in Projects to refresh/retry. Selection and scroll in Projects and
+help, and `u` in Projects to refresh/retry. When the registry is empty, Enter opens
+setup instructions; it does not create a project. Selection and scroll in Projects and
 task selection/filter/scroll/event feed are retained per project during this app
 session. Paths and individual project errors are shown in scrollable details.
 Readable queue means only that the queue could be read, not that an executor or
@@ -118,7 +119,11 @@ is active, changing project or returning is blocked. Q requests stop and waits
 for attempt finalization and lock release before exiting. This compatible
 foreground lifecycle does not yet implement service-owned background detach.
 In a registered project’s task screen, `h` opens recorded runs for the selected
-task, and `i` shows local project settings and integrations. `a` on Projects
+task, `l` opens the current project screen’s event feed without reading archived
+logs, and `i` shows local project settings and integrations. In the workspace,
+`/` searches task IDs and titles; `f` cycles the queue-status filter. Use
+`e` to edit the task, `g` to edit workflow steps, `w` and `p` for project and task
+profiles, and `c` to clear the event feed. `a` on Projects
 opens attention records when present. A recorded active attempt is not a live
 check; integration evidence is local, not a connectivity probe. Enter opens
 details, Esc goes back, and `u` refreshes local data. Coordinator dispatch
@@ -130,6 +135,27 @@ the documented JSON directly to update project settings. Neither repository need
 FlowForge files or copies of shared agents. Project `.opencode`/MCP settings and
 project instructions remain available because cwd, `--dir` and `PWD` all point to
 the workspace. Project files cannot change FlowForge's central settings.
+
+## Existing JSONL queues and compatibility commands
+
+A queue contains one JSON object per line. A minimal pending task is:
+
+```json
+{"id":"task-1","task_file":"tasks/first-task.md","status":"todo"}
+```
+
+The example resolves the task path relative to the workspace. Older
+[example rows](../fake-tasks.jsonl) show the wire format but include obsolete
+`steps` and `step_labels` fields; use workflows and optional `run_steps` instead.
+
+Without an explicit project, the legacy launchers read `PROJECT_DIR` and
+`TASKS_FILE` from the process environment or `.env` in their working directory
+(environment wins). Keep `steps.json` beside the legacy queue. See the
+[compatibility server setup](headless-server.md#3-env-configuration)
+and [environment template](../.env.example). To retry a failed legacy task with a
+two-hour per-step timeout, use
+`python3 run-task.py --task-id task-1 --step-timeout 7200`; `0` disables the
+per-step timeout for that invocation.
 
 ## Task discovery and artifacts
 
@@ -381,6 +407,10 @@ structure and the selected task; an unrelated completed or missing task does not
 block an explicit healthy selection. Batches validate tasks as selected and stop
 with a configuration error on invalid task configuration, retaining earlier results
 and history. They do not silently skip invalid pending tasks.
+
+For the legacy status watcher, `python3 watch-task.py --once` prints one
+report, `--interval 10` changes the default five-second refresh, and `--db FILE`
+selects another OpenCode database (default `~/.local/share/opencode/opencode.db`).
 
 Project status uses the recorded session, checks the workspace when the SQLite
 schema exposes it, and only falls back to titles containing a hash of the canonical
