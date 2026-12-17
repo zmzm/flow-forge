@@ -36,7 +36,13 @@ from flowforge_config import RuntimeContext
 from flowforge_execution import Execution, preflight
 from flowforge_models import StepConfig
 from flowforge_navigation import ProjectScope, project_scope
-from flowforge_navigation_ui import MainMenuScreen, NavigationHelp, ProjectsScreen
+from flowforge_navigation_ui import (
+    MENU_SECTIONS,
+    MainMenuScreen,
+    NavigationHelp,
+    ProjectsScreen,
+    SectionScreen,
+)
 from flowforge_runner_config import resolve_step
 from flowforge_runners import RunnerReport, get_runner
 
@@ -1339,7 +1345,8 @@ class TasksUI(App[None]):
         self._screen_serial = 0
         self.initial_context = context
         self.task_screens: dict[ProjectScope, ProjectTasksScreen] = {}
-        self.main_menu = MainMenuScreen(self.open_projects)
+        self.main_menu = MainMenuScreen(self.open_section)
+        self.sections: dict[str, SectionScreen] = {}
         self.projects_screen = ProjectsScreen(self.open_project)
 
     def on_mount(self) -> None:
@@ -1356,6 +1363,20 @@ class TasksUI(App[None]):
                 screen._set_status(reason)
                 return True
         return False
+
+    def open_section(self, section: str) -> None:
+        if self._navigation_blocked() or self.screen is not self.main_menu:
+            return
+        if section == "Projects":
+            self.open_projects()
+        elif section in MENU_SECTIONS:
+            if section not in self.sections:
+                self.sections[section] = SectionScreen(section)
+                self.install_screen(self.sections[section], f"section-{section}")
+            screen = self.sections[section]
+            if screen.is_mounted:
+                screen.loading = True
+            self.push_screen(screen)
 
     def open_projects(self) -> None:
         if self._navigation_blocked() or isinstance(self.screen, ModalScreen):
@@ -1408,7 +1429,7 @@ class TasksUI(App[None]):
                 self.open_projects()
             else:
                 self.sub_title = "Projects"
-        elif self.screen is self.projects_screen:
+        elif self.screen is self.projects_screen or isinstance(self.screen, SectionScreen):
             self.pop_screen()
             self.sub_title = "Main menu"
 

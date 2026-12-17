@@ -65,8 +65,8 @@ See [central defaults](../examples/flowforge-config.json),
 The commands below describe the current project-scoped interface. `flowforge ui`
 opens a keyboard-led main menu and registered project selection. The broader
 [platform TUI](superpowers/specs/2026-12-06-flowforge-platform-tui-direction.md)
-also plans dedicated agent/run/approval/integration screens; those sections remain
-marked unavailable until FP-10.
+also covers the read-only Tasks, Agents, Runs, Approvals and Integrations views.
+These are not a second scheduler or a second place to make approval decisions.
 
 Supply your existing agent definitions through the import process below first.
 No replacement prompts are bundled or invented. The bundled `steps.json` remains
@@ -117,9 +117,11 @@ screen `r` explicitly runs the selection and `s` stops it. While a UI-owned run
 is active, changing project or returning is blocked. Q requests stop and waits
 for attempt finalization and lock release before exiting. This compatible
 foreground lifecycle does not yet implement service-owned background detach.
-FP-10 reuses the App shell and sibling Screen interface in `flowforge_ui.py` and
-`flowforge_navigation_ui.py`; it should not add another scheduler or duplicate
-task progress.
+In the read-only sections, use arrows to select, Enter for details, Esc to
+return and `u` to refresh local data. Integration status describes local
+records, not reachability; a visible task does not imply authorization
+to run it. Coordinator dispatch and project pause are not available
+through these screens.
 
 Use `--project-config /path/project.json` on doctor/sync/run/status/reset/TUI as an
 alternative to registration. Registration fails on an existing id. Inspect/edit

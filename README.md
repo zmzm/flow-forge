@@ -179,7 +179,10 @@ queue read access or individual errors; runtime health remains unknown. `u` refr
 or retries. Directory projects need an explicit `flowforge sync --project NAME`
 before their tasks can open; browsing never synchronizes or starts work.
 
-The other main-menu sections are marked unavailable pending FP-10. See the
+The main menu also offers read-only Tasks, Agents, Runs, Approvals and
+Integrations views across registered projects. Queue state is not scheduler
+readiness; local integration data is not an online check. For actions, open
+the existing project task screen. See the
 [TUI direction and acceptance requirements](docs/superpowers/specs/2026-12-06-flowforge-platform-tui-direction.md)
 and the [platform task board](https://trello.com/b/zYlLxIj2/flowforge-agent-platform)
 for the broader platform direction. The screenshot below shows the task view.

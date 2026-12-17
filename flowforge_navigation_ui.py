@@ -7,6 +7,7 @@ from pathlib import Path
 
 from rich.markup import escape
 from rich.text import Text
+from textual import events
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
 from textual.screen import ModalScreen, Screen
@@ -15,6 +16,7 @@ from textual.widgets.option_list import Option
 
 from flowforge_config import RuntimeContext, resolve_context
 from flowforge_navigation import ProjectListing, inspect_project, load_project_overview
+from flowforge_sections import Item, Section, load_section
 
 MENU_SECTIONS = ("Projects", "Tasks", "Agents", "Runs", "Approvals", "Integrations")
 
@@ -33,12 +35,13 @@ class NavigationHelp(ModalScreen[None]):
                 "[b]FlowForge navigation[/b]\n\n"
                 "↑/↓ select · Enter open · Esc back · ? help\n"
                 "Projects: u refresh/retry; full paths in scrollable details.\n"
-                "Tasks: f filter · u refresh · e edit · g workflow · r run · s stop\n"
+                "Global lists: read-only · Enter details · u refresh · Esc back.\n"
+                "Project tasks: f filter · u refresh · e edit · g workflow · r run · s stop\n"
                 "Profiles: w project default · p task override · Enter save · Esc cancel\n\n"
                 "Opening a screen never starts work.\n"
                 "Q exits. An active UI-owned run is stopped first; exit waits for finalization.\n"
                 "Project switching is blocked while that run is active.\n"
-                "Background detach and other menu sections are not available yet."
+                "Background detach is not available."
             )
         yield Footer()
 
@@ -54,22 +57,19 @@ class MainMenuScreen(Screen):
     #menu_status { height: auto; min-height: 2; margin: 1 2; }
     """
 
-    def __init__(self, on_projects: Callable[[], None]) -> None:
+    def __init__(self, on_section: Callable[[str], None]) -> None:
         super().__init__()
-        self.on_projects = on_projects
+        self.on_section = on_section
 
     def compose(self) -> ComposeResult:
         yield Header()
         yield Static("[b]FlowForge[/b] / Main menu", id="menu_heading")
         yield OptionList(
-            *(
-                Option(name if name == "Projects" else f"{name} — unavailable", id=name.lower())
-                for name in MENU_SECTIONS
-            ),
+            *(Option(name, id=name.lower()) for name in MENU_SECTIONS),
             id="menu",
         )
         yield Static(
-            "Open Projects to choose a registered project. No active project.", id="menu_status"
+            "Projects opens task controls. Other sections are read-only.", id="menu_status"
         )
         yield Footer()
 
@@ -77,12 +77,140 @@ class MainMenuScreen(Screen):
         self.query_one(OptionList).focus()
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        if event.option.id == "projects":
-            self.on_projects()
-        else:
-            self.query_one("#menu_status", Static).update(
-                "Section unavailable; planned in FP-10. Open a project to use its task screen."
-            )
+        self.on_section(MENU_SECTIONS[event.option_index])
+
+
+class SectionDetails(ModalScreen[None]):
+    DEFAULT_CSS = """
+    SectionDetails { align: center middle; background: $background 80%; }
+    SectionDetails VerticalScroll { width: 94%; max-height: 90%; height: auto;
+        border: round $accent; padding: 1; background: $surface; }
+    """
+    BINDINGS = [("escape", "close", "Back")]
+
+    def __init__(self, section: str, item: Item) -> None:
+        super().__init__()
+        self.section = section
+        self.item = item
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll():
+            yield Static(Text(f"{self.section} / Details · Esc back\n\n{self.item.details}"))
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one(VerticalScroll).focus()
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class SectionScreen(Screen):
+    """A retained snapshot and cursor per menu section, never an execution owner."""
+
+    DEFAULT_CSS = """
+    SectionScreen { background: #0a0f16; color: #d8e5f5; }
+    #section_heading { height: 2; margin: 0 1; }
+    #section_table { height: 1fr; min-height: 3; margin: 0 1; }
+    #section_preview { height: 5; margin: 0 1; padding: 0 1; border: round #244463; }
+    #section_status { height: auto; max-height: 3; margin: 0 1; }
+    """
+    BINDINGS = [("u", "refresh", "Refresh/retry")]
+
+    def __init__(self, section: str) -> None:
+        super().__init__()
+        self.section = section
+        self.snapshot = Section((), "")
+        self.loading = False
+        self._generation = 0
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static(f"FlowForge / {self.section} · Read-only", id="section_heading")
+        yield DataTable(id="section_table", cursor_type="row")
+        yield Static("", id="section_preview")
+        yield Static("Loading…", id="section_status")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        table = self.query_one(DataTable)
+        table.add_column("Project", width=14)
+        table.add_column(
+            {"Agents": "Workflow", "Integrations": "Adapter"}.get(self.section, "Task"), width=20
+        )
+        table.add_column(
+            {"Agents": "Profile", "Runs": "Recorded", "Tasks": "Queue"}.get(self.section, "Status")
+        )
+
+    def on_resize(self, event: events.Resize) -> None:
+        compact = event.size.width < 60 or event.size.height < 18
+        self.query_one("#section_preview", Static).display = not compact
+        hint = " · Resize to 60×18" if compact else ""
+        self.query_one("#section_heading", Static).update(
+            Text(f"FlowForge / {self.section} · Read-only{hint}")
+        )
+
+    def on_screen_resume(self) -> None:
+        self.app.sub_title = self.section
+        self.query_one(DataTable).focus()
+        if not self._generation or self.loading:
+            self.action_refresh()
+
+    def action_refresh(self) -> None:
+        self.loading = True
+        self._generation += 1
+        self.query_one("#section_status", Static).update("Loading…")
+        generation = self._generation
+        self.run_worker(lambda: self._read(generation), thread=True)
+
+    def _read(self, generation: int) -> None:
+        try:
+            snapshot = load_section(self.section)
+        except Exception:
+            # A malformed registry must not crash the app or expose raw exception data.
+            snapshot = Section((), "Unavailable. Check local configuration; u retries.")
+        self.app.call_from_thread(self._apply, generation, snapshot)
+
+    def _apply(self, generation: int, snapshot: Section) -> None:
+        if generation != self._generation or not self.is_active:
+            return
+        table = self.query_one(DataTable)
+        old = self._current()
+        scroll = table.scroll_y
+        self.snapshot = snapshot
+        self.loading = False
+        table.clear()
+        selected = None
+        for index, item in enumerate(snapshot.items):
+            table.add_row(Text(item.project), Text(item.subject), Text(item.status))
+            if old and item.key == old.key:
+                selected = index
+        table.move_cursor(row=selected or 0)
+        if selected is not None:
+            table.scroll_to(y=scroll, animate=False)
+        self._preview()
+        status = snapshot.message
+        if old and selected is None:
+            status = "Selection disappeared. " + status
+        self.query_one("#section_status", Static).update(Text(status))
+
+    def _current(self) -> Item | None:
+        index = self.query_one(DataTable).cursor_row
+        return self.snapshot.items[index] if 0 <= index < len(self.snapshot.items) else None
+
+    def _preview(self) -> None:
+        item = self._current()
+        self.query_one("#section_preview", Static).update(
+            Text(item.details if item else self.snapshot.message)
+        )
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        self._preview()
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        item = self._current()
+        if item and self.is_active and not self.loading:
+            self.app.push_screen(SectionDetails(self.section, item))
 
 
 class ProjectsScreen(Screen):

@@ -429,16 +429,73 @@ class ProjectNavigationUITests(ProjectCase, unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(app.screen, navigation_ui.MainMenuScreen)
         self.assertEqual({p: p.read_bytes() for p in before}, before)
 
+    async def section_loaded(self, pilot):
+        for _ in range(100):
+            await pilot.pause(0.02)
+            screen = pilot.app.screen
+            if isinstance(screen, navigation_ui.SectionScreen) and not screen.loading:
+                return screen
+        self.fail("Section did not finish loading")
+
+    async def test_keyboard_read_only_sections_restore_scoped_selection(self):
+        other = self.two_projects()
+        before = {p: p.read_bytes() for p in (self.context.tasks_file, other.tasks_file)}
+        app = ui.TasksUI(menu=True)
+        with mock.patch.object(ui.Execution, "open", side_effect=AssertionError("navigation ran")):
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.press("down", "enter")
+                tasks = await self.section_loaded(pilot)
+                self.assertEqual([x.project for x in tasks.snapshot.items], ["one", "two"])
+                self.assertNotEqual(tasks.snapshot.items[0].key, tasks.snapshot.items[1].key)
+                await pilot.press("down", "enter")
+                self.assertIsInstance(app.screen, navigation_ui.SectionDetails)
+                self.assertIn("B other task", app.screen.item.details)
+                self.assertNotIn("B-other.log", app.screen.item.details)
+                await pilot.press("escape", "?", "escape", "u")
+                await self.section_loaded(pilot)
+                self.assertEqual(tasks.query_one(DataTable).cursor_row, 1)
+                await pilot.press("escape", "enter")
+                self.assertIs(await self.section_loaded(pilot), tasks)
+                self.assertEqual(tasks.query_one(DataTable).cursor_row, 1)
+                (self.root / "projects" / "two.json").unlink()
+                await pilot.press("u")
+                await self.section_loaded(pilot)
+                self.assertIn(
+                    "disappeared", str(tasks.query_one("#section_status", Static).render())
+                )
+                await pilot.resize_terminal(48, 12)
+                self.assertIn("Resize", str(tasks.query_one("#section_heading", Static).render()))
+                self.assertFalse(tasks.query_one("#section_preview", Static).display)
+                await pilot.press("enter")
+                self.assertIsInstance(app.screen, navigation_ui.SectionDetails)
+                await pilot.press("escape")
+                await pilot.resize_terminal(60, 18)
+                self.assertTrue(tasks.query_one("#section_preview", Static).display)
+                for section, expected in (
+                    ("Agents", "Configured steps"),
+                    ("Runs", "No native attempts"),
+                    ("Approvals", "No verified pending"),
+                    ("Integrations", "Unavailable"),
+                ):
+                    await pilot.press("escape", "down", "enter")
+                    screen = await self.section_loaded(pilot)
+                    self.assertEqual(screen.section, section)
+                    self.assertIn(expected, str(screen.snapshot))
+                    self.assertGreater(screen.query_one("#section_status", Static).region.height, 0)
+                    self.assertGreater(screen.query_one(DataTable).region.height, 0)
+                await pilot.press("escape")
+                self.assertIs(app.screen, app.main_menu)
+                self.assertFalse(app.task_screens)
+        self.assertEqual({p: p.read_bytes() for p in before}, before)
+
     async def test_errors_empty_help_small_terminal_and_unavailable_sections(self):
         (self.root / "projects" / "one.json").write_text("bad config")
         app = ui.TasksUI(menu=True)
         async with app.run_test(size=(60, 18)) as pilot:
             await pilot.press("down", "enter")
-            self.assertIsInstance(app.screen, navigation_ui.MainMenuScreen)
-            self.assertIn(
-                "unavailable", str(app.screen.query_one("#menu_status", Static).render()).lower()
-            )
-            await pilot.press("up", "enter")
+            tasks = await self.section_loaded(pilot)
+            self.assertEqual(tasks.snapshot.items[0].status, "Unavailable")
+            await pilot.press("escape", "up", "enter")
             projects = await self.loaded(pilot)
             self.assertEqual(projects.query_one(DataTable).row_count, 1)
             await pilot.press("enter")

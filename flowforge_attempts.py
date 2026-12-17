@@ -334,8 +334,15 @@ def platform_run_ref(entry: Mapping[str, Any], task_ref: TaskRef) -> RunRef | No
 
 
 def _records(context: RuntimeContext) -> list[tuple[str, dict[str, Any]]]:
+    return validated_runner_records(context, read_tasks_jsonl(context.tasks_file))
+
+
+def validated_runner_records(
+    context: RuntimeContext, tasks: list[dict[str, Any]]
+) -> list[tuple[str, dict[str, Any]]]:
+    """Validate native attempt ownership in one caller-supplied queue snapshot."""
     records: list[tuple[str, dict[str, Any]]] = []
-    for task in read_tasks_jsonl(context.tasks_file):
+    for task in tasks:
         history = task.get("history", [])
         if not isinstance(history, list):
             raise ValueError("Invalid runner history")
