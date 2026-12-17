@@ -173,6 +173,9 @@ Use `./flowforge ui --project NAME` or `--project-config FILE` to open tasks dir
 `python3 tasks-ui.py` keeps its legacy environment-based startup and also accepts
 explicit project selection. The Projects view requires no legacy project variables.
 
+The [Midnight Plum design spec](docs/superpowers/specs/2026-12-17-flowforge-midnight-plum.md)
+defines the shared terminal palette, compact Projects picker and workspace layout.
+
 Arrow keys select, Enter opens, Esc goes back, and `?` opens help. Returning retains
 each project's task selection, filter, scroll and event feed. Projects shows actual
 queue read access or individual errors; runtime health remains unknown. `u` refreshes

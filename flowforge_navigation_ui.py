@@ -10,14 +10,20 @@ from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import VerticalScroll
+from textual.containers import Center, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.timer import Timer
-from textual.widgets import DataTable, Footer, Header, Static
+from textual.widgets import DataTable, Footer, Header, Input, Static
 
 from flowforge_config import RuntimeContext, resolve_context
-from flowforge_navigation import ProjectListing, inspect_project, load_project_overview
+from flowforge_navigation import (
+    ProjectListing,
+    ProjectOverview,
+    inspect_project,
+    load_project_overview,
+)
 from flowforge_sections import Item, Section, load_attention
+from flowforge_theme import COLOR_ERROR, COLOR_FOCUS, COLOR_INFO, COLOR_SUCCESS, COLOR_WARNING
 
 SECTION_READ_TIMEOUT = 10.0
 
@@ -26,7 +32,7 @@ class NavigationHelp(ModalScreen[None]):
     DEFAULT_CSS = """
     NavigationHelp { align: center middle; background: $background 80%; }
     NavigationHelp VerticalScroll { width: 90%; height: auto; max-height: 90%;
-        border: round $accent; padding: 1 2; background: $surface; }
+        border: round $plum-divider; padding: 1 2; background: $surface; }
     """
     BINDINGS = [("escape", "close", "Close help")]
 
@@ -35,7 +41,7 @@ class NavigationHelp(ModalScreen[None]):
             yield Static(
                 "[b]FlowForge navigation[/b]\n\n"
                 "↑/↓ select · Enter open · Esc back · ? help\n"
-                "Projects: u refresh/retry; full paths in scrollable details.\n"
+                "Projects: / filter · u refresh/retry · d project paths and queue details.\n"
                 "Projects: a opens recorded attention items when shown.\n"
                 "Task views: h recorded runs · i settings and integration · Enter details.\n"
                 "Project tasks: f filter · u refresh · e edit · g workflow · r run · s stop\n"
@@ -55,18 +61,19 @@ class SectionDetails(ModalScreen[None]):
     DEFAULT_CSS = """
     SectionDetails { align: center middle; background: $background 80%; }
     SectionDetails VerticalScroll { width: 94%; max-height: 90%; height: auto;
-        border: round $accent; padding: 1; background: $surface; }
+        border: round $plum-divider; padding: 1; background: $surface; }
     """
     BINDINGS = [("escape", "close", "Back")]
 
-    def __init__(self, section: str, item: Item) -> None:
+    def __init__(self, section: str, details: str) -> None:
         super().__init__()
         self.section = section
-        self.item = item
+        self.details = details
 
     def compose(self) -> ComposeResult:
         with VerticalScroll():
-            yield Static(Text(f"{self.section} / Details · Esc back\n\n{self.item.details}"))
+            heading = Text(f"{self.section} / Details", style=f"bold {COLOR_FOCUS}")
+            yield Static(heading.append(" · Esc back\n\n").append(self.details))
         yield Footer()
 
     def on_mount(self) -> None:
@@ -80,10 +87,10 @@ class SectionScreen(Screen):
     """A retained snapshot and cursor per menu section, never an execution owner."""
 
     DEFAULT_CSS = """
-    SectionScreen { background: #0a0f16; color: #d8e5f5; }
+    SectionScreen { background: $background; color: $text; }
     #section_heading { height: 2; margin: 0 1; }
     #section_table { height: 1fr; min-height: 3; margin: 0 1; }
-    #section_preview { height: 5; margin: 0 1; padding: 0 1; border: round #244463; }
+    #section_preview { height: 5; margin: 0 1; padding: 0 1; border: round $plum-divider; }
     #section_status { height: auto; max-height: 3; margin: 0 1; }
     """
     BINDINGS = [("u", "refresh", "Refresh/retry")]
@@ -220,21 +227,48 @@ class SectionScreen(Screen):
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         item = self._current()
         if item and self.is_active and not self.loading:
-            self.app.push_screen(SectionDetails(self.section, item))
+            self.app.push_screen(SectionDetails(self.section, item.details))
+
+
+class ProjectFilter(Input):
+    """Printable keys are input; Escape returns to the list without clearing it."""
+
+    BINDINGS = [
+        Binding("escape,down,up", "return_to_projects", "Back to list"),
+    ]
+
+    def action_return_to_projects(self) -> None:
+        self.screen.query_one("#projects_table", DataTable).focus()
 
 
 class ProjectsScreen(Screen):
     DEFAULT_CSS = """
-    ProjectsScreen { background: #0a0f16; color: #d8e5f5; }
-    #projects_heading { height: 2; margin: 0 1; }
-    #projects_table { height: 1fr; min-height: 3; margin: 0 1; }
-    #project_details_panel { height: 6; margin: 0 1; border: round #244463; }
-    #project_details { height: auto; }
-    #projects_attention { height: 1; margin: 0 1; }
-    #projects_status { height: auto; max-height: 3; min-height: 1; margin: 0 1; }
+    ProjectsScreen { background: $background; color: $text; }
+    #projects_bar { background: $panel; color: $text; height: 1; padding: 0 2; }
+    #project_center { height: 1fr; min-height: 0; padding: 0 1; align: center middle; }
+    #project_switcher { width: 100%; max-width: 58; height: auto; max-height: 100%; }
+    #projects_heading { height: 3; margin-top: 1; color: $plum-muted; }
+    #projects_filter { height: 3; margin: 0 0 1 0; color: $text;
+        background: $background; border: round $plum-divider; }
+    #projects_filter:focus { border: round $accent; }
+    #projects_table { height: auto; min-height: 3; max-height: 8; background: $surface; }
+    #projects_table > .datatable--header { background: $surface; color: $plum-muted; }
+    #projects_table > .datatable--cursor { background: $plum-selection; color: $text; text-style: bold; }
+    #projects_table:focus > .datatable--cursor { background: $plum-selection; color: $text; }
+    #project_details_panel { height: 1; margin: 1 0 0 0; }
+    #project_details { height: auto; color: $plum-muted; }
+    #projects_attention { height: auto; max-height: 2; padding: 0 1;
+        background: $panel; color: $warning; }
+    #projects_status { height: auto; min-height: 1; max-height: 2; color: $plum-muted; }
+    #projects_keys { height: 1; padding: 0 2; background: $panel; color: $plum-muted; }
+    ProjectsScreen.-small #projects_heading { height: 1; margin-top: 0; }
+    ProjectsScreen.-small #projects_table { max-height: 5; }
+    ProjectsScreen.-small #project_details_panel { margin-top: 0; }
     """
     BINDINGS = [
+        ("slash", "filter", "Filter"),
         ("u", "refresh", "Refresh/retry"),
+        ("d", "project_details", "Project details"),
         Binding("a", "attention", "Attention", show=False),
     ]
 
@@ -250,29 +284,65 @@ class ProjectsScreen(Screen):
         self.loading = False
         self._generation = 0
         self._selection: str | None = None
+        self._visible: tuple[ProjectOverview, ...] = ()
+        self._fallback: str | None = None
+        self._marked: str | None = None
+        self._detail_text = ""
         self._preferred_config: Path | None = None
         self._refresh_on_resume = False
         self._opening = False
 
     def compose(self) -> ComposeResult:
-        yield Header()
-        yield Static(
-            "[b]FlowForge / Projects[/b]\nNo active project · Enter opens tasks",
-            id="projects_heading",
-        )
-        yield DataTable(id="projects_table", cursor_type="row")
-        with VerticalScroll(id="project_details_panel"):
-            yield Static("Loading projects…", id="project_details")
-        yield Static("Loading projects…", id="projects_status")
-        yield Static("", id="projects_attention")
-        yield Footer()
+        yield Static("[b]FlowForge[/b] / Projects", id="projects_bar")
+        with Center(id="project_center"), Vertical(id="project_switcher"):
+            yield Static("", id="projects_heading")
+            yield ProjectFilter(placeholder="/  Type to filter projects…", id="projects_filter")
+            yield DataTable(id="projects_table", cursor_type="row")
+            with VerticalScroll(id="project_details_panel"):
+                yield Static("Loading projects…", id="project_details")
+            yield Static("Loading projects…", id="projects_status")
+            yield Static("", id="projects_attention")
+        yield Static("↑↓ Select  / Filter  Enter Open  d Info  ? Help  q Quit", id="projects_keys")
 
     def on_mount(self) -> None:
         table = self.query_one(DataTable)
-        table.add_columns("Project", "Tasks", "Read access")
+        table.add_column("PROJECT", key="project", width=27)
+        table.add_column("TASKS", width=7)
+        table.add_column("QUEUE", width=15)
         table.focus()
         self.query_one("#projects_attention", Static).display = False
         self.action_refresh()
+
+    def on_resize(self, event: events.Resize) -> None:
+        small = event.size.height <= 18
+        self.set_class(small, "-small")
+        self.query_one("#projects_heading", Static).update(
+            "[b]Projects[/b]"
+            if small
+            else "PROJECT SWITCHER\n[b]Projects[/b]\nFind a project and open its task queue."
+        )
+
+    def set_loading(self, loading: bool) -> None:
+        # We render local status ourselves. Textual's Screen loading overlay steals
+        # key events (including Esc needed to cancel an in-flight project open).
+        pass
+
+    def action_filter(self) -> None:
+        self.cancel_open()
+        self.query_one(ProjectFilter).focus()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "projects_filter":
+            self.cancel_open()
+            self._render_listing(keep_scroll=False)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "projects_filter":
+            self.query_one(DataTable).focus()
+
+    def action_project_details(self) -> None:
+        if self._detail_text and not self.loading:
+            self.app.push_screen(SectionDetails("Projects", self._detail_text))
 
     def action_refresh(self) -> None:
         self._opening = False
@@ -316,12 +386,19 @@ class ProjectsScreen(Screen):
         active = sum(item.status == "active" for item in summary.items)
         failed = len(summary.items) - decisions - active
         if summary.incomplete and not summary.items:
-            widget.update("a Attention unavailable · u retries")
-        else:
-            title = "Attention (partial)" if summary.incomplete else "Attention"
-            widget.update(
-                f"a {title}: {decisions} decisions · {active} active records · {failed} failed"
+            widget.update("a Attention: could not check · u retry")
+            return
+        title = "Attention (partial)" if summary.incomplete else "Attention"
+        parts = [
+            Text(text, style=style)
+            for count, text, style in (
+                (decisions, f"{decisions} pending", COLOR_WARNING),
+                (active, f"{active} active records", COLOR_INFO),
+                (failed, f"{failed} failed attempts", COLOR_ERROR),
             )
+            if count
+        ]
+        widget.update(Text(f"a {title}: ").append_text(Text(" · ").join(parts)))
 
     def _read_listing(self, generation: int) -> None:
         listing = load_project_overview()
@@ -335,77 +412,132 @@ class ProjectsScreen(Screen):
             return
         self.loading = False
         self.listing = listing
-        scroll = table.scroll_y
         selected = self._selection
-        if self._preferred_config is not None:
-            selected = next(
-                (
-                    row.project_id
-                    for row in listing.projects
-                    if row.config_file.resolve() == self._preferred_config
-                ),
-                selected,
-            )
-            self._preferred_config = None
+        disappeared = bool(selected and all(row.project_id != selected for row in listing.projects))
+        if disappeared:
+            self._selection = None
+        self._select_preferred()
+        self._render_listing(disappeared=disappeared)
+
+    @staticmethod
+    def _queue_label(row: ProjectOverview) -> Text:
+        if row.task_count is not None:
+            return Text("+ Readable", style=COLOR_SUCCESS)
+        if row.context is None:
+            return Text("x Bad config", style=COLOR_ERROR)
+        if (row.error or "").startswith("Queue not synchronized"):
+            return Text("! Not synced", style=COLOR_WARNING)
+        return Text("x Unavailable", style=COLOR_ERROR)
+
+    @staticmethod
+    def _project_label(project: str, selected: bool) -> Text:
+        label = Text(("› " if selected else "  ") + project, no_wrap=True, overflow="ellipsis")
+        if selected:
+            label.stylize(COLOR_FOCUS, 0, 1)
+        return label
+
+    def _render_listing(self, *, disappeared: bool = False, keep_scroll: bool = True) -> None:
+        table = self.query_one(DataTable)
+        query = self.query_one(ProjectFilter).value.strip().casefold()
+        scroll = table.scroll_y
+        visible = tuple(row for row in self.listing.projects if query in row.project_id.casefold())
+        selected = self._selection
+        match = next((i for i, row in enumerate(visible) if row.project_id == selected), None)
+        index = 0 if match is None else match
+        self._visible = visible
+        self._fallback = visible[index].project_id if visible and match is None else None
+        if selected is None and visible:
+            self._selection = visible[index].project_id
         table.clear()
-        for row in listing.projects:
+        self._marked = visible[index].project_id if visible else None
+        for i, row in enumerate(visible):
             table.add_row(
-                Text(row.project_id),
+                self._project_label(row.project_id, i == index),
                 str(row.task_count) if row.task_count is not None else "unknown",
-                Text(row.error or "Queue readable; runtime unknown"),
+                self._queue_label(row),
                 key=row.project_id,
             )
-        index = next((i for i, row in enumerate(listing.projects) if row.project_id == selected), 0)
         table.move_cursor(row=index)
-        table.scroll_to(y=scroll, animate=False)
-        self._selection = listing.projects[index].project_id if listing.projects else None
+        if keep_scroll and match is not None:
+            table.scroll_to(y=scroll, animate=False)
         self._show_details(index)
-        status = listing.error or (
+        status = self.listing.error or (
             "No registered projects. Use flowforge project add; u retries."
-            if not listing.projects
-            else "↑/↓ select · Enter open · u refresh · Esc back"
+            if not self.listing.projects
+            else "No projects match this filter. Press / to change it."
+            if not visible
+            else "Queue access only; no runtime check.  u Refresh"
         )
-        if selected and selected != self._selection:
-            status = "Selected project disappeared; select another. " + status
-        self.query_one("#projects_status", Static).update(escape(status))
+        if disappeared:
+            status = "Selected project disappeared. " + status
+        if not self.loading:
+            self.query_one("#projects_status", Static).update(Text(status))
 
     def select_project(self, config_file: Path | None) -> None:
         """Seed Back from a direct project launch without guessing a registered ID."""
         self._preferred_config = config_file.resolve() if config_file else None
-        if not self.is_mounted or self.loading or self._preferred_config is None:
-            return
-        for index, row in enumerate(self.listing.projects):
+        if self.is_mounted and not self.loading and self._select_preferred():
+            self._render_listing()
+
+    def _select_preferred(self) -> bool:
+        if self._preferred_config is None:
+            return False
+        for row in self.listing.projects:
             if row.config_file.resolve() == self._preferred_config:
                 self._selection = row.project_id
-                self.query_one(DataTable).move_cursor(row=index)
-                self._show_details(index)
                 self._preferred_config = None
-                break
+                return True
+        return False
 
     def _show_details(self, index: int) -> None:
+        self._detail_text = ""
         if not self.listing.projects:
             text = self.listing.error or "No registered projects. Use flowforge project add --help."
-        else:
-            row = self.listing.projects[index]
+        elif not self._visible:
+            text = ""
+        elif 0 <= index < len(self._visible):
+            row = self._visible[index]
             context = row.context
-            text = f"Project: {row.project_id}\nConfig: {row.config_file}\n"
+            self._detail_text = f"Project: {row.project_id}\nConfig: {row.config_file}\n"
             if context:
-                text += (
+                self._detail_text += (
                     f"Workspace: {context.workspace}\nQueue: {context.tasks_file}\n"
                     f"Runs: {context.runs_dir}\n"
                 )
-            text += row.error or "Queue readable. Runtime/integration health has not been checked."
-        self.query_one("#project_details", Static).update(escape(text))
+            text = row.error or "Queue readable. Runtime/integration health has not been checked."
+            self._detail_text += text
+            text = f"d Details · {text}"
+        else:
+            text = ""
+        self.query_one("#project_details", Static).update(Text(text))
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        if 0 <= event.cursor_row < len(self.listing.projects):
-            self._selection = self.listing.projects[event.cursor_row].project_id
-            self._show_details(event.cursor_row)
+        index = event.cursor_row
+        if 0 <= index < len(self._visible):
+            table = self.query_one(DataTable)
+            project = self._visible[index].project_id
+            # Rebuilds can queue a highlight for a now-obsolete row.
+            if project != event.row_key.value or index != table.cursor_row:
+                return
+            if project != self._fallback:
+                self._selection = project
+                self._fallback = None
+            if self._marked != project:
+                if self._marked is not None:
+                    table.update_cell(
+                        self._marked, "project", self._project_label(self._marked, False)
+                    )
+                table.update_cell(project, "project", self._project_label(project, True))
+                self._marked = project
+            self._show_details(index)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        if self.loading or not 0 <= event.cursor_row < len(self.listing.projects):
+        if self.loading or not self.is_active or not 0 <= event.cursor_row < len(self._visible):
             return
-        row = self.listing.projects[event.cursor_row]
+        row = self._visible[event.cursor_row]
+        if row.project_id != event.row_key.value:
+            return
+        self._selection = row.project_id
         self._opening = True
         self._generation += 1
         self.loading = True

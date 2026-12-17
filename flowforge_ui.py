@@ -21,7 +21,6 @@ from textual.widgets import (
     Button,
     DataTable,
     Footer,
-    Header,
     Input,
     OptionList,
     RichLog,
@@ -31,15 +30,27 @@ from textual.widgets import (
 
 import flowforge_profile_selection as profiles
 import pipeline_runner as runner
+from flowforge_attempts import validated_runner_records
 from flowforge_cli import ui_main as main
 from flowforge_config import RuntimeContext
 from flowforge_execution import Execution, preflight
 from flowforge_models import StepConfig
 from flowforge_navigation import ProjectScope, project_scope
 from flowforge_navigation_ui import NavigationHelp, ProjectsScreen, SectionScreen
+from flowforge_pool_identity import IdentityConflict, read_valid_identity
 from flowforge_runner_config import resolve_step
 from flowforge_runners import RunnerReport, get_runner
-from flowforge_sections import load_attention, load_project_section
+from flowforge_sections import _validate_attempt, load_attention, load_project_section
+from flowforge_theme import (
+    COLOR_DIM,
+    COLOR_ERROR,
+    COLOR_FOCUS,
+    COLOR_INFO,
+    COLOR_MUTED,
+    COLOR_SUCCESS,
+    COLOR_WARNING,
+    MIDNIGHT_PLUM,
+)
 
 FILTERS = ["all", "todo", "running", "failed", "done"]
 EVENT_TEXT_LIMIT = 2_000
@@ -151,17 +162,21 @@ def fmt_agents(task: dict[str, Any], context=None) -> str:
     return ", ".join(agents.get(step["id"], "Codex") for step in step_configs)
 
 
+def _workspace_label(value: object) -> str:
+    return "".join(char if char.isprintable() else " " for char in str(value))
+
+
 def status_color(status: str) -> str:
     s = status.lower()
     if s == "done":
-        return "green"
+        return COLOR_SUCCESS
     if s == "failed":
-        return "red"
+        return COLOR_ERROR
     if s == "running":
-        return "cyan"
-    if s == "todo":
-        return "yellow"
-    return "magenta"
+        return COLOR_INFO
+    if s in {"blocked", "review"}:
+        return COLOR_WARNING
+    return COLOR_MUTED
 
 
 class EditTaskScreen(ModalScreen[dict[str, Any] | None]):
@@ -577,97 +592,99 @@ class ProfileScreen(ModalScreen[RuntimeContext | None]):
         self.dismiss(None)
 
 
-class ProjectTasksScreen(Screen):
+class TaskSearchScreen(ModalScreen[str | None]):
     DEFAULT_CSS = """
-    Screen {
-        layout: vertical;
-        background: #0a0f16;
-        color: #d8e5f5;
-    }
-
-    #project_path { height: 2; margin: 0 1; }
-
-    #toolbar {
-        height: 2;
-        margin: 0 1;
-        color: #99b4d4;
-    }
-
-    #main {
-        height: 1fr;
-        margin: 0 1;
-    }
-
-    #table_panel {
-        width: 2fr;
-        border: round #244463;
-        margin-right: 1;
-        padding: 0 1;
-    }
-
-    #details_panel {
-        width: 1fr;
-        border: round #244463;
-        padding: 0 1;
-        background: #0c141f;
-    }
-
-    #details_title {
-        height: 1;
-        color: #90d0ff;
-        text-style: bold;
-        margin-bottom: 1;
-    }
-
-    #events_panel {
-        height: 1fr;
-        min-height: 4;
-        max-height: 12;
-        margin: 0 1;
-        border: round #2f4f6e;
-        background: #0b131d;
-        padding: 0 1;
-    }
-
-    #events_header {
-        height: 1;
-        color: #8de3ff;
-        text-style: bold;
-        margin-bottom: 1;
-    }
-
-    #events_feed {
-        height: 1fr;
-        border: tall #1b3349;
-        background: #07101a;
-        color: #dbe7f3;
-    }
-
-    #status {
-        height: 1;
-        margin: 0 1 1 1;
-        color: #b8cde6;
+    TaskSearchScreen { align: center middle; background: $background 80%; }
+    TaskSearchScreen Vertical {
+        width: 90%; max-width: 62; height: auto;
+        border: round $primary; background: $surface; padding: 1;
     }
     """
+    BINDINGS = [("escape", "cancel", "Cancel")]
 
-    DEFAULT_CSS += """
-    #details { height: auto; }
-    ProjectTasksScreen.compact #main { layout: vertical; min-height: 7; }
-    ProjectTasksScreen.compact #table_panel {
-        width: 1fr; height: 1fr; min-height: 4; margin-right: 0;
+    def __init__(self, value: str) -> None:
+        super().__init__()
+        self.value = value
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static("Filter tasks by title or ID · Enter applies · empty clears")
+            yield Input(value=self.value, placeholder="Title or task ID", id="task_search")
+
+    def on_mount(self) -> None:
+        self.query_one(Input).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self.dismiss(event.value.strip())
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class ProjectTasksScreen(Screen):
+    DEFAULT_CSS = """
+    ProjectTasksScreen {
+        layout: vertical;
+        background: $surface;
+        color: $foreground;
     }
-    ProjectTasksScreen.compact #details_panel { width: 1fr; height: 3; }
+    #project_path {
+        height: 2; padding: 0 1; background: $panel;
+        border-bottom: solid $plum-divider;
+    }
+    #toolbar { height: 1; margin: 0 1; color: $plum-muted; background: $surface; }
+    #main { height: 1fr; margin: 0 1; min-height: 7; }
+    #table_panel {
+        width: 1fr; min-width: 24;
+        border: round $plum-divider; margin-right: 1; padding: 0 1;
+        background: $background;
+    }
+    #table_panel:focus-within { border: round $primary; }
+    #task_count { height: 2; margin: 0 0 1 0; color: $plum-muted; }
+    #tasks_table { height: 1fr; background: $background; }
+    #tasks_table > .datatable--cursor { background: $plum-selection; text-style: bold; }
+    #tasks_table:focus > .datatable--cursor {
+        background: $plum-selection; color: $foreground; text-style: bold;
+    }
+    #details_panel {
+        width: 2fr; border: round $plum-divider;
+        padding: 0 1; background: $background;
+    }
+    #details_panel:focus { border: round $primary; }
+    #details_title {
+        color: $plum-muted;
+        border-bottom: solid $plum-divider; height: 2;
+    }
+    #details { height: auto; }
+    #events_panel {
+        height: 1; margin: 0 1; opacity: 0%; background: $background;
+    }
+    #events_header { display: none; height: 1; color: $plum-muted; }
+    #events_feed { height: 1fr; background: $background; }
+    ProjectTasksScreen.show-logs #events_panel {
+        height: 1fr; min-height: 4; max-height: 12;
+        opacity: 100%; border: round $plum-divider;
+    }
+    ProjectTasksScreen.show-logs #events_header { display: block; }
+    #status { height: 1; margin: 0 1; color: $plum-muted; }
+    ProjectTasksScreen.compact #main { layout: vertical; }
+    ProjectTasksScreen.compact #table_panel { width: 1fr; height: 1fr; min-height: 4; margin: 0; }
+    ProjectTasksScreen.compact #task_count { margin: 0; }
+    ProjectTasksScreen.compact #details_panel { width: 1fr; height: 4; }
     ProjectTasksScreen.compact #details_title { display: none; }
-    ProjectTasksScreen.compact #events_panel { height: 3; min-height: 3; }
-    ProjectTasksScreen.compact #events_header { display: none; }
-    ProjectTasksScreen.compact #events_feed { border: none; }
+    ProjectTasksScreen.compact.full-overview #table_panel { display: none; }
+    ProjectTasksScreen.compact.full-overview #details_panel { height: 1fr; }
+    ProjectTasksScreen.compact.full-overview #details_title { display: block; }
+    ProjectTasksScreen.compact.show-logs #events_panel { height: 5; min-height: 4; }
+    ProjectTasksScreen.compact.show-logs #events_header { display: none; }
     """
 
     BINDINGS = [
         ("q", "quit", "Quit (stop/wait)"),
         ("escape", "back", "Back"),
         ("u", "refresh", "Refresh"),
-        ("f", "cycle_filter", "Filter"),
+        ("f", "cycle_filter", "Status"),
+        ("slash", "search_tasks", "Search"),
         ("r", "run_selected", "Run"),
         ("s", "stop_run", "Stop"),
         ("e", "edit_selected", "Edit"),
@@ -677,6 +694,7 @@ class ProjectTasksScreen(Screen):
         ("i", "project_integrations", "Project settings"),
         ("p", "task_profile", "Task profile"),
         ("c", "clear_events", "Clear Feed"),
+        ("l", "toggle_logs", "Logs"),
     ]
 
     def __init__(self, context: RuntimeContext) -> None:
@@ -685,6 +703,7 @@ class ProjectTasksScreen(Screen):
         self.tasks: list[dict[str, Any]] = []
         self.visible_tasks: list[dict[str, Any]] = []
         self.filter_index = 0
+        self.task_query = ""
         self.selected_index: int | None = None
         self.read_error: str | None = None
         self.configuration_error: str | None = None
@@ -705,18 +724,21 @@ class ProjectTasksScreen(Screen):
         self.spinner_index = 0
 
     def compose(self) -> ComposeResult:
-        yield Header()
         yield Static(
-            escape(f"Project: {self.context.project_id}\nWorkspace: {self.context.workspace}"),
+            f"[{COLOR_FOCUS}]■[/] [b]FlowForge[/b] / Projects / {escape(self.context.project_id)}",
             id="project_path",
         )
         yield Static("", id="toolbar")
 
         with Horizontal(id="main"):
             with Vertical(id="table_panel"):
-                yield DataTable(id="tasks_table")
+                yield Static("", id="task_count")
+                yield DataTable(id="tasks_table", show_header=False)
             with VerticalScroll(id="details_panel"):
-                yield Static("TASK DETAILS", id="details_title")
+                yield Static(
+                    f"[b {COLOR_FOCUS}]Overview[/]    [{COLOR_MUTED}]h History   l Logs[/]",
+                    id="details_title",
+                )
                 yield Static("Select a task", id="details")
 
         with Vertical(id="events_panel"):
@@ -729,20 +751,27 @@ class ProjectTasksScreen(Screen):
     def on_mount(self) -> None:
         table = self.query_one("#tasks_table", DataTable)
         table.cursor_type = "row"
-        table.add_columns("ID", "Status", "Agents", "Log")
+        table.add_column("Task", width=28)
+        self.query_one("#events_feed", RichLog).can_focus = False
         self._update_events_header()
         self.set_interval(0.15, self._tick_spinner)
         self._load_and_render()
         self._set_status("Ready")
 
     def on_resize(self, event) -> None:
-        self.set_class(event.size.width < 90 or event.size.height < 30, "compact")
+        self.set_class(event.size.width < 90, "compact")
+
+    def _focus_workspace(self) -> None:
+        if self.has_class("full-overview"):
+            self.query_one("#details_panel", VerticalScroll).focus()
+        else:
+            self.query_one("#tasks_table", DataTable).focus()
 
     def on_screen_resume(self) -> None:
         self.app.sub_title = self.context.project_id
         self._load_and_render()
         self._set_status("Ready")
-        self.query_one("#tasks_table", DataTable).focus()
+        self._focus_workspace()
 
     def action_refresh(self) -> None:
         self._load_and_render()
@@ -752,6 +781,15 @@ class ProjectTasksScreen(Screen):
         self.filter_index = (self.filter_index + 1) % len(FILTERS)
         self._load_and_render()
         self._set_status(f"Filter: {FILTERS[self.filter_index]}")
+
+    def action_search_tasks(self) -> None:
+        self.app.push_screen(TaskSearchScreen(self.task_query), self._apply_task_search)
+
+    def _apply_task_search(self, value: str | None) -> None:
+        if value is not None:
+            self.task_query = value
+            self._load_and_render()
+            self._set_status("Tasks filtered" if value else "Text filter cleared")
 
     def action_clear_events(self) -> None:
         self.query_one("#events_feed", RichLog).clear()
@@ -808,6 +846,8 @@ class ProjectTasksScreen(Screen):
             return
         self.run_lock = lock
 
+        self.add_class("show-logs")
+        self.query_one("#events_feed", RichLog).can_focus = True
         self.runner_active = True
         self.running_task_id = task_id
         self.run_control = runner.RunControl()
@@ -845,7 +885,25 @@ class ProjectTasksScreen(Screen):
     def action_project_integrations(self) -> None:
         cast("TasksUI", self.app).open_project_section(self, "Integrations")
 
+    def action_toggle_logs(self) -> None:
+        self.toggle_class("show-logs")
+        self.query_one("#events_feed", RichLog).can_focus = self.has_class("show-logs")
+        if self.has_class("show-logs"):
+            self.query_one("#events_feed", RichLog).focus()
+            self._set_status("This screen’s event feed · no archived log opened · Esc closes")
+        else:
+            self._focus_workspace()
+            self._set_status("Overview")
+
     def action_back(self) -> None:
+        if self.runner_active:
+            cast("TasksUI", self.app).navigate_back()
+            return
+        if self.has_class("show-logs") or self.has_class("full-overview"):
+            self.remove_class("show-logs" if self.has_class("show-logs") else "full-overview")
+            self.query_one("#events_feed", RichLog).can_focus = False
+            self._focus_workspace()
+            return
         cast("TasksUI", self.app).navigate_back()
 
     def action_quit(self) -> None:
@@ -1177,19 +1235,28 @@ class ProjectTasksScreen(Screen):
                 t for t in self.tasks if str(t.get("status", "todo")) == status_filter
             ]
 
+        query = self.task_query.casefold()
+        if query:
+            self.visible_tasks = [
+                task
+                for task in self.visible_tasks
+                if any(query in str(task.get(key, "")).casefold() for key in ("id", "title"))
+            ]
+
         table.clear()
         for task in self.visible_tasks:
             try:
-                agents_text = fmt_agents(task, self.context)
+                fmt_agents(task, self.context)
             except (OSError, ValueError, RuntimeError) as exc:
-                agents_text = "configuration unavailable"
                 self.configuration_error = f"Configuration error: {exc}"
-            table.add_row(
-                Text(str(task.get("id", "-"))),
-                Text(str(task.get("status", "todo"))),
-                Text(agents_text),
-                Text(str(task.get("last_run_log", "-"))),
-            )
+            task_id = _workspace_label(task.get("id", "-"))
+            status = _workspace_label(task.get("status", "unknown"))
+            title = _workspace_label(task.get("title") or task_id)
+            cell = Text(overflow="ellipsis", no_wrap=True)
+            cell.append(status.upper(), style=f"bold {status_color(status)}")
+            cell.append(" · " + task_id, style=COLOR_FOCUS)
+            cell.append("\n" + title)
+            table.add_row(cell, height=2)
 
         if self.visible_tasks:
             idx = next(
@@ -1209,15 +1276,24 @@ class ProjectTasksScreen(Screen):
                 escape(self.read_error or "No tasks in current filter")
             )
 
-        profile_keys = "" if self.context.legacy else " | w project profile, p task profile"
-        section_keys = "" if self.context.legacy else "h Runs · i Settings | "
-        self.query_one("#toolbar", Static).update(
-            f"{section_keys}[b]{escape(self.context.project_id)}[/b] | filter: [cyan]{status_filter}[/cyan] "
-            f"| total: {len(self.tasks)} | shown: {len(self.visible_tasks)} | keys: e edit task, g config, r run, s stop{profile_keys}"
+        label = f"/ {_workspace_label(self.task_query)}" if query else "/ Filter tasks"
+        self.query_one("#task_count", Static).update(
+            f"[b]TASKS[/b]  {len(self.visible_tasks)}/{len(self.tasks)} · f {status_filter}\n"
+            f"[{COLOR_FOCUS}]{escape(label)}[/]"
         )
+        keys = "Enter Overview · l Logs · f Status"
+        if not self.context.legacy:
+            keys = "h Runs · i Settings · " + keys
+        self.query_one("#toolbar", Static).update(keys)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         self._select_row(event.cursor_row)
+        if self._selected_task() is not None:
+            if not self.runner_active:
+                self.remove_class("show-logs")
+                self.query_one("#events_feed", RichLog).can_focus = False
+            self.add_class("full-overview")
+            self.query_one("#details_panel", VerticalScroll).focus()
 
     def _select_row(self, row_index: int) -> None:
         if row_index < 0 or row_index >= len(self.visible_tasks):
@@ -1248,7 +1324,7 @@ class ProjectTasksScreen(Screen):
         return self.visible_tasks[self.selected_index]
 
     def _render_details(self, task: dict[str, Any]) -> None:
-        raw_status = str(task.get("status", "todo"))
+        raw_status = _workspace_label(task.get("status", "unknown"))
         st_color = status_color(raw_status)
 
         outputs = task.get("outputs", {})
@@ -1256,13 +1332,13 @@ class ProjectTasksScreen(Screen):
         if isinstance(outputs, dict) and outputs:
             for key, value in outputs.items():
                 outputs_lines.append(
-                    f"[#6dd3ff]{escape(str(key))}[/#6dd3ff]: [#b8f7a4]{escape(str(value))}[/#b8f7a4]"
+                    f"[{COLOR_INFO}]{escape(str(key))}[/{COLOR_INFO}]: [{COLOR_SUCCESS}]{escape(str(value))}[/{COLOR_SUCCESS}]"
                 )
         else:
             outputs_lines.append("[dim]-[/dim]")
 
         agents_lines: list[str] = []
-        profile_summary = ""
+        profile_summary = "Legacy workflow configuration\n"
         agents_heading = "AGENTS"
         try:
             step_configs = self.context.steps(task)
@@ -1270,8 +1346,9 @@ class ProjectTasksScreen(Screen):
                 profile = profiles.describe_profile(self.context, task)
                 chain = " → ".join(step["id"] for step in profile["steps"])
                 profile_summary = escape(
+                    f"Effective: {profile['name']} ({profile['source']})\n"
                     f"Project: {profile['project_default'] or 'legacy'} · Override: {profile['task_override'] or 'inherit'}\n"
-                    f"Effective: {profile['name']} ({profile['source']}) · {chain}\n"
+                    f"{chain}\n"
                 )
                 if profile["name"] != "legacy":
                     agents_heading = "CONFIGURED TEMPLATES (offline fixture only)"
@@ -1303,9 +1380,9 @@ class ProjectTasksScreen(Screen):
                     "" if run_steps is None or key in run_step_set else " [dim](skipped)[/dim]"
                 )
                 agents_lines.append(
-                    f"[#6dd3ff]{escape(step['label'])}[/#6dd3ff] "
+                    f"[{COLOR_INFO}]{escape(step['label'])}[/{COLOR_INFO}] "
                     f"[dim]({escape(key)})[/dim]: "
-                    f"[#ffcc8a]{escape(name)} / {escape(snapshot.native_binding)}[/#ffcc8a]"
+                    f"[{COLOR_WARNING}]{escape(name)} / {escape(snapshot.native_binding)}[/{COLOR_WARNING}]"
                     f"\n[dim]{escape(snapshot.role)} · {escape(availability)} · "
                     f"model {escape(model_detail)}, observed unknown[/dim]{active_marker}"
                 )
@@ -1313,15 +1390,47 @@ class ProjectTasksScreen(Screen):
             self.configuration_error = f"Configuration error: {exc}"
             agents_lines.append(f"[red]{escape(str(exc))}[/red]")
 
+        attempt = "Not recorded"
+        result = "No verified result shown here; see History for scoped evidence."
+        try:
+            records = validated_runner_records(self.context, [task])
+            if records:
+                task_id, entry = records[-1]
+                binding = (
+                    read_valid_identity(self.context)
+                    if "run_snapshot" in entry or "platform_run_ref" in entry
+                    else None
+                )
+                _validate_attempt(task_id, entry, binding)
+                phase = entry["phase"]
+                recorded = entry.get("outcome") if phase == "terminal" else phase
+                attempt = escape(
+                    f"{_workspace_label(entry['ref']['attempt_id'])} · recorded {recorded}"
+                )
+        except (
+            OSError,
+            ValueError,
+            RuntimeError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            IdentityConflict,
+        ):
+            attempt = "Unavailable: invalid or mismatched native history."
+        heading = escape(_workspace_label(task.get("title") or task.get("id", "Unknown task")))
+        task_id = escape(_workspace_label(task.get("id", "-")))
         text = (
-            f"[#8ec5ff][b]ID[/b][/#8ec5ff]: [white]{escape(str(task.get('id', '-')))}[/white]\n"
-            f"[#8ec5ff][b]STATUS[/b][/#8ec5ff]: [{st_color}]{escape(raw_status)}[/{st_color}]\n"
-            f"[#8ec5ff][b]TASK FILE[/b][/#8ec5ff]: [#d7e4f2]{escape(str(task.get('task_file', '-')))}[/#d7e4f2]\n"
-            f"{profile_summary}"
-            f"\n[#8ec5ff][b]{agents_heading}[/b][/#8ec5ff]:\n" + "\n".join(agents_lines) + "\n\n"
-            f"[#8ec5ff][b]SESSION[/b][/#8ec5ff]: [#e3c8ff]{escape(str(task.get('session_id', '-')))}[/#e3c8ff]\n"
-            f"[#8ec5ff][b]LAST LOG[/b][/#8ec5ff]: [#ffdca8]{escape(str(task.get('last_run_log', '-')))}[/#ffdca8]\n"
-            "\n[#8ec5ff][b]OUTPUTS[/b][/#8ec5ff]:\n" + "\n".join(outputs_lines)
+            f"[bold {COLOR_FOCUS}]{task_id} / TASK DETAIL[/]\n"
+            f"[bold]{heading}[/bold]  [{st_color}]Queue: {escape(raw_status.upper())}[/]\n"
+            f"\n[bold {COLOR_MUTED}]WORKFLOW[/]\n{profile_summary}"
+            f"\n[bold {COLOR_MUTED}]LATEST RECORDED ATTEMPT[/]\n{attempt}\n"
+            f"[{COLOR_DIM}]Live state and usage not checked.[/]\n"
+            f"\n[bold {COLOR_MUTED}]RESULT[/]\n{result}\n"
+            f"\n[bold {COLOR_MUTED}]{agents_heading}[/]\n" + "\n".join(agents_lines) + "\n"
+            f"\n[{COLOR_MUTED}]Task file:[/] {escape(str(task.get('task_file', '-')))}\n"
+            f"[{COLOR_MUTED}]Session:[/] {escape(str(task.get('session_id', '-')))}\n"
+            f"[{COLOR_MUTED}]Last log reference:[/] {escape(str(task.get('last_run_log', '-')))}\n"
+            f"\n[bold {COLOR_MUTED}]OUTPUT REFERENCES[/]\n" + "\n".join(outputs_lines)
         )
         self.query_one("#details", Static).update(text)
 
@@ -1346,6 +1455,8 @@ class TasksUI(App[None]):
 
     def __init__(self, context: RuntimeContext | None = None, *, menu: bool = False) -> None:
         super().__init__()
+        self.register_theme(MIDNIGHT_PLUM)
+        self.theme = MIDNIGHT_PLUM.name
         if context is None and not menu:
             from flowforge_config import legacy_context
 
