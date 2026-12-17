@@ -469,6 +469,11 @@ class ProjectsScreen(Screen):
         self._applied_project_width = self._project_width
 
     def _render_keys(self) -> None:
+        # A late Attention callback may see its badge before the footer unmounts,
+        # or after the footer has already gone away during screen teardown.
+        footer = next(iter(self.query("#projects_keys").results(Static)), None)
+        if footer is None:
+            return
         small = self.has_class("-small")
         if self._home_mode == "welcome":
             actions = [("Enter", "Setup"), ("u", "Refresh")]
@@ -483,7 +488,7 @@ class ProjectsScreen(Screen):
             Text().append(key, style=f"bold {COLOR_FOCUS}").append(" " + label)
             for key, label in actions
         )
-        self.query_one("#projects_keys", Static).update(keys)
+        footer.update(keys)
 
     def on_resize(self, event: events.Resize) -> None:
         width = event.size.width

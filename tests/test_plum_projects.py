@@ -103,6 +103,21 @@ class PlumProjectsTests(ProjectCase, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(field.value, "san")
             self.assertIn("─", str(tab.get_row("sandbox")[0]))
 
+    async def test_attention_callback_tolerates_footer_already_removed(self):
+        app = ui.TasksUI(menu=True)
+        async with app.run_test(size=(80, 24)) as pilot:
+            screen = await self.loaded(pilot)
+            badge = screen.query_one("#projects_attention", Static)
+            footer = screen.query_one("#projects_keys", Static)
+            # Match the teardown order seen in CI: the badge still exists while the
+            # independent footer has unmounted when the worker callback arrives.
+            await footer.remove()
+            self.assertFalse(list(screen.query("#projects_keys")))
+            screen._apply_attention(Section((), "Could not check attention.", incomplete=True))
+            self.assertTrue(badge.display)
+            self.assertIn("could not check", str(badge.render()))
+            self.assertFalse(screen._attention_pending)
+
     async def test_compact_attention_and_keyboard_help_are_not_clipped(self):
         ref = ("one", None, "task", "attempt")
         summary = Section((Item(ref, "one", "task", "failed", "Recorded attempt"),), "Not live")
