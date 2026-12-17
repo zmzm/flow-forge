@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 from rich.markup import escape
@@ -13,7 +14,7 @@ from textual.binding import Binding
 from textual.containers import Center, Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.timer import Timer
-from textual.widgets import DataTable, Footer, Header, Input, Static
+from textual.widgets import Button, DataTable, Footer, Header, Input, Static
 
 from flowforge_config import RuntimeContext, resolve_context
 from flowforge_navigation import (
@@ -247,6 +248,47 @@ _TASK_COUNT_WIDTH = 7
 _QUEUE_COLUMN_WIDTH = 17
 
 
+class FirstProjectSetup(ModalScreen[None]):
+    """Show explicit registration commands without running them."""
+
+    DEFAULT_CSS = """
+    FirstProjectSetup { align: center middle; background: $background 80%; }
+    FirstProjectSetup VerticalScroll {
+        width: 90%; max-width: 76; height: auto; max-height: 90%;
+        padding: 1 2; border: round $accent; background: $surface;
+    }
+    FirstProjectSetup Static { height: auto; }
+    """
+    BINDINGS = [("escape", "close", "Back")]
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll():
+            yield Static(
+                Text("Add your first project", style="bold")
+                .append(
+                    "\n\nFrom the FlowForge checkout, replace the example name and paths with yours.\n"
+                )
+                .append(
+                    "\n./flowforge project add my-project \\\n"
+                    "  --workspace /path/to/repo \\\n"
+                    "  --tasks-dir /path/to/inbox\n"
+                    "./flowforge sync --project my-project\n",
+                    style="bold",
+                )
+                .append(
+                    "\nFor an existing JSONL queue, use --tasks-file instead and skip sync."
+                    "\nReturn here with Esc, then press u to refresh. Nothing has been created."
+                )
+            )
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one(VerticalScroll).focus()
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 class ProjectsScreen(Screen):
     DEFAULT_CSS = """
     ProjectsScreen { background: $surface; color: $text; }
@@ -261,6 +303,32 @@ class ProjectsScreen(Screen):
     #projects_brand {
         height: 3; margin-bottom: 1; color: $text; content-align: center middle;
     }
+    .projects-home-card {
+        display: none; width: 100%; max-width: 56; height: auto; align: center middle;
+        padding: 1 2; border: round $plum-divider; background: $background;
+    }
+    ProjectsScreen.-spaced .projects-home-card { padding: 2 3; }
+    .projects-home-card Static { height: auto; content-align: center middle; text-align: center; }
+    .projects-home-caption { color: $plum-muted; margin: 0 0 1 0; }
+    .projects-home-connector {
+        display: none; height: 1; color: $plum-divider; text-align: center; content-align: center middle;
+    }
+    ProjectsScreen.-welcome .projects-home-connector,
+    ProjectsScreen.-single .projects-home-connector { display: block; }
+    ProjectsScreen.-welcome #projects_brand,
+    ProjectsScreen.-single #projects_brand { margin-bottom: 0; }
+    .projects-home-name { margin: 0 0 1 0; color: $text; text-style: bold; }
+    .projects-home-action { height: 3; }
+    .projects-home-card Button {
+        width: auto; min-width: 0; height: 3; padding: 0 1;
+        background: $surface; color: $text; border: round $plum-divider;
+    }
+    .projects-home-card Button:focus {
+        background: $plum-selection; border: round $accent; text-style: bold;
+    }
+    ProjectsScreen.-small .projects-home-card { padding: 0 1; }
+    ProjectsScreen.-small .projects-home-name { margin: 0; }
+    ProjectsScreen.-small .projects-home-caption { margin: 0; }
     #projects_filter { height: 3; margin: 0 0 1 0; color: $text;
         background: $background; border: round $plum-divider; }
     #projects_filter:focus { border: round $accent; }
@@ -312,6 +380,7 @@ class ProjectsScreen(Screen):
         self.attention = Section((), "")
         self._attention_pending = False
         self.listing = ProjectListing(())
+        self._listing_loaded = False
         self.loading = False
         self._generation = 0
         self._selection: str | None = None
@@ -325,6 +394,7 @@ class ProjectsScreen(Screen):
         self._spaced_rows = False
         self._project_width = _DEFAULT_PROJECT_WIDTH
         self._applied_project_width = 0
+        self._home_mode = "table"
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="projects_bar"):
@@ -334,6 +404,23 @@ class ProjectsScreen(Screen):
             yield Static("MIDNIGHT PLUM / 01", id="projects_theme_label")
         with Center(id="project_center"), Vertical(id="project_switcher"):
             yield Static(self._brand_mark(compact=False), id="projects_brand")
+            yield Static("│", classes="projects-home-connector")
+            with Center():
+                with Vertical(id="projects-welcome", classes="projects-home-card"):
+                    yield Static("Welcome to FlowForge", classes="projects-home-name")
+                    yield Static(
+                        "Connect an existing workspace and its task queue to get started.",
+                        classes="projects-home-caption",
+                    )
+                    with Center(classes="projects-home-action"):
+                        yield Button(
+                            "Add first project · setup instructions", id="projects-add-first"
+                        )
+                with Vertical(id="projects-single", classes="projects-home-card"):
+                    yield Static("", id="projects-single-name", classes="projects-home-name")
+                    yield Static("", id="projects-single-summary", classes="projects-home-caption")
+                    with Center(classes="projects-home-action"):
+                        yield Button("Open project", id="projects-open-single")
             yield ProjectFilter(placeholder="/  Type to filter projects…", id="projects_filter")
             yield DataTable(
                 id="projects_table", cursor_type="row", cursor_foreground_priority="renderable"
@@ -383,7 +470,12 @@ class ProjectsScreen(Screen):
 
     def _render_keys(self) -> None:
         small = self.has_class("-small")
-        actions = [("↑↓", "Select"), ("/", "Filter"), ("Enter", "Open"), ("d", "Info")]
+        if self._home_mode == "welcome":
+            actions = [("Enter", "Setup"), ("u", "Refresh")]
+        elif self._home_mode == "single":
+            actions = [("Enter", "Open"), ("d", "Info"), ("u", "Refresh")]
+        else:
+            actions = [("↑↓", "Select"), ("/", "Filter"), ("Enter", "Open"), ("d", "Info")]
         if not small and (self.attention.items or self.attention.incomplete):
             actions.append(("a", "Attention"))
         actions.extend((("?", "Help"), ("q", "Quit")))
@@ -421,7 +513,60 @@ class ProjectsScreen(Screen):
         # key events (including Esc needed to cancel an in-flight project open).
         pass
 
+    def _listing_mode(self) -> str:
+        if not self._listing_loaded or self.listing.error:
+            return "table"
+        projects = self.listing.projects
+        if not projects and not self.loading:
+            return "welcome"
+        if len(projects) == 1:
+            row = projects[0]
+            if row.context is not None and row.task_count is not None and row.error is None:
+                return "single"
+        return "table"
+
+    def _focus_projects(self) -> None:
+        if self._home_mode == "welcome":
+            self.query_one("#projects-add-first", Button).focus()
+        elif self._home_mode == "single":
+            self.query_one("#projects-open-single", Button).focus()
+        else:
+            self.query_one(DataTable).focus()
+
+    def _render_home(self, mode: str) -> None:
+        changed = mode != self._home_mode
+        self._home_mode = mode
+        for state in ("welcome", "single"):
+            self.set_class(mode == state, f"-{state}")
+            self.query_one(f"#projects-{state}", Vertical).display = mode == state
+        for selector in ("#projects_filter", "#projects_table"):
+            self.query_one(selector).display = mode == "table"
+        self.query_one("#projects_rule").display = mode == "table" and not self._spaced_rows
+        if mode == "single":
+            row = self.listing.projects[0]
+            self.query_one("#projects-single-name", Static).update(
+                Text(row.project_id, style="bold", overflow="ellipsis", no_wrap=True)
+            )
+            count = row.task_count
+            summary = Text(f"{count} {'task' if count == 1 else 'tasks'} · Queue: ")
+            self.query_one("#projects-single-summary", Static).update(
+                summary.append_text(self._queue_label(row))
+            )
+        self._render_keys()
+        if changed and self.is_active:
+            self._focus_projects()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if self.loading or not self.is_active:
+            return
+        if event.button.id == "projects-add-first" and self._home_mode == "welcome":
+            self.app.push_screen(FirstProjectSetup())
+        elif event.button.id == "projects-open-single" and self._home_mode == "single":
+            self._start_project_open(self.listing.projects[0])
+
     def action_filter(self) -> None:
+        if self._home_mode != "table":
+            return
         self.cancel_open()
         self.query_one(ProjectFilter).focus()
 
@@ -515,6 +660,7 @@ class ProjectsScreen(Screen):
             return
         self.loading = False
         self.listing = listing
+        self._listing_loaded = True
         selected = self._selection
         disappeared = bool(selected and all(row.project_id != selected for row in listing.projects))
         if disappeared:
@@ -548,7 +694,10 @@ class ProjectsScreen(Screen):
 
     def _render_listing(self, *, disappeared: bool = False, keep_scroll: bool = True) -> None:
         table = self.query_one(DataTable)
-        query = self.query_one(ProjectFilter).value.strip().casefold()
+        mode = self._listing_mode()
+        if self.loading and mode == "table" and self._home_mode == "welcome":
+            mode = self._home_mode
+        query = self.query_one(ProjectFilter).value.strip().casefold() if mode == "table" else ""
         scroll = table.scroll_y
         visible = tuple(row for row in self.listing.projects if query in row.project_id.casefold())
         selected = self._selection
@@ -577,12 +726,11 @@ class ProjectsScreen(Screen):
         table.move_cursor(row=index)
         if keep_scroll and match is not None:
             table.scroll_to(y=scroll, animate=False)
+        self._render_home(mode)
         self._show_details(index)
         status = self.listing.error or (
-            "No registered projects. Use flowforge project add; u retries."
-            if not self.listing.projects
-            else "No projects match this filter. Press / to change it."
-            if not visible
+            "No projects match this filter. Press / to change it."
+            if mode == "table" and self.listing.projects and not visible
             else ""
         )
         if disappeared:
@@ -627,7 +775,9 @@ class ProjectsScreen(Screen):
         else:
             text = ""
         self.query_one("#project_details", Static).update(Text(text))
-        self.query_one("#project_details_panel", VerticalScroll).display = bool(text)
+        self.query_one("#project_details_panel", VerticalScroll).display = (
+            bool(text) and self._home_mode == "table"
+        )
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         index = event.cursor_row
@@ -650,11 +800,19 @@ class ProjectsScreen(Screen):
             self._show_details(index)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        if self.loading or not self.is_active or not 0 <= event.cursor_row < len(self._visible):
+        if (
+            self._home_mode != "table"
+            or self.loading
+            or not self.is_active
+            or not 0 <= event.cursor_row < len(self._visible)
+        ):
             return
         row = self._visible[event.cursor_row]
         if row.project_id != event.row_key.value:
             return
+        self._start_project_open(row)
+
+    def _start_project_open(self, row: ProjectOverview) -> None:
         self._selection = row.project_id
         self._opening = True
         self._generation += 1
@@ -681,9 +839,15 @@ class ProjectsScreen(Screen):
         self.loading = False
         self._opening = False
         if error or context is None:
-            self.query_one("#projects_status", Static).update(
-                escape(error or "Project unavailable")
-            )
+            reason = error or "Project unavailable"
+            if self._home_mode == "single":
+                # Do not keep saying "Readable" after the Enter recheck proved otherwise.
+                row = self.listing.projects[0]
+                self.listing = ProjectListing(
+                    (replace(row, context=context, task_count=None, error=reason),)
+                )
+                self._render_listing()
+            self.query_one("#projects_status", Static).update(escape(reason))
             return
         self.on_open(context)
 
@@ -698,4 +862,4 @@ class ProjectsScreen(Screen):
             self._refresh_on_resume = False
             self.action_refresh()
         self.app.sub_title = "Projects"
-        self.query_one(DataTable).focus()
+        self._focus_projects()

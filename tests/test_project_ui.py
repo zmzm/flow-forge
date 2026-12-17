@@ -605,12 +605,10 @@ class ProjectNavigationUITests(ProjectCase, unittest.IsolatedAsyncioTestCase):
             await pilot.press("u")
             projects = await self.loaded(pilot)
             self.assertEqual(projects.query_one(DataTable).row_count, 0)
-            self.assertIn(
-                "project add", str(projects.query_one("#project_details", Static).render())
-            )
+            self.assertFalse(projects.query_one(DataTable).display)
+            self.assertTrue(projects.query_one("#projects-welcome").display)
             await pilot.resize_terminal(80, 24)
-            self.assertGreater(projects.query_one("#project_details", Static).region.height, 0)
-            self.assertGreater(projects.query_one("#projects_status", Static).region.height, 0)
+            self.assertGreater(projects.query_one("#projects-add-first").region.height, 0)
 
     async def test_open_revalidates_removed_project(self):
         self.two_projects()

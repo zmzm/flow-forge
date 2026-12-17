@@ -76,6 +76,9 @@ class PlumProjectsTests(ProjectCase, unittest.IsolatedAsyncioTestCase):
             await pilot.press("down", "slash", "s", "a", "n")
             self.assertEqual(field.value, "san")
             self.assertEqual(tab.row_count, 1)
+            self.assertTrue(tab.display)
+            self.assertTrue(field.display)
+            self.assertFalse(screen.query_one("#projects-single").display)
             await pilot.resize_terminal(60, 18)
             self.assertIs(app.focused, field)
             self.assertEqual(field.value, "san")
@@ -163,3 +166,128 @@ class PlumProjectsTests(ProjectCase, unittest.IsolatedAsyncioTestCase):
                     self.assertIn("1 active records", str(badge.render()))
                     self.assertIn("1 failed attempt", str(badge.render()))
                     self.assertEqual(table.max_scroll_x, 0)
+
+    def assert_centered_horizontally(self, widget, anchor):
+        left = 2 * widget.region.x + widget.region.width
+        right = 2 * anchor.region.x + anchor.region.width
+        self.assertLessEqual(abs(left - right), 2)
+
+    async def test_empty_registry_opens_setup_help_without_writing(self):
+        registry = self.root / "projects"
+        for path in registry.glob("*.json"):
+            path.unlink()
+        app = ui.TasksUI(menu=True)
+        with mock.patch.object(ui.Execution, "open", side_effect=AssertionError("ran")):
+            async with app.run_test(size=(60, 18)) as pilot:
+                screen = await self.loaded(pilot)
+                welcome = screen.query_one("#projects-welcome")
+                setup = screen.query_one("#projects-add-first")
+                self.assertTrue(welcome.display)
+                self.assertFalse(screen.query_one("#projects-single").display)
+                self.assertFalse(screen.query_one(Input).display)
+                self.assertFalse(screen.query_one(DataTable).display)
+                self.assertFalse(screen.query_one("#projects_attention").display)
+                self.assertIs(app.focused, setup)
+                self.assert_centered_horizontally(welcome, screen.query_one("#projects_brand"))
+                self.assert_centered_horizontally(setup, welcome)
+                self.assertLessEqual(
+                    setup.region.bottom, screen.query_one("#projects_keys").region.y
+                )
+                await pilot.press("enter")
+                self.assertIsInstance(app.screen, navigation.FirstProjectSetup)
+                text = " ".join(str(widget.render()) for widget in app.screen.query(Static))
+                self.assertIn("flowforge project add", text)
+                await pilot.press("escape")
+                self.assertIs(app.screen, screen)
+                self.assertIs(app.focused, setup)
+        self.assertEqual(list(registry.glob("*.json")), [])
+
+    async def test_single_readable_project_opens_from_card_and_returns(self):
+        (self.root / "projects" / "sandbox.json").unlink()
+        before = self.context.tasks_file.read_bytes()
+        app = ui.TasksUI(menu=True)
+        with mock.patch.object(ui.Execution, "open", side_effect=AssertionError("ran")):
+            async with app.run_test(size=(110, 31)) as pilot:
+                screen = await self.loaded(pilot)
+                card = screen.query_one("#projects-single")
+                open_project = screen.query_one("#projects-open-single")
+                self.assertTrue(card.display)
+                self.assertFalse(screen.query_one("#projects-welcome").display)
+                self.assertFalse(screen.query_one(Input).display)
+                self.assertFalse(screen.query_one(DataTable).display)
+                self.assertIn(
+                    "one", str(screen.query_one("#projects-single-name", Static).render())
+                )
+                summary = str(screen.query_one("#projects-single-summary", Static).render())
+                self.assertIn("1 task", summary)
+                self.assertIn("readable", summary.casefold())
+                self.assert_centered_horizontally(card, screen.query_one("#projects_brand"))
+                self.assert_centered_horizontally(open_project, card)
+                await pilot.resize_terminal(60, 18)
+                self.assert_centered_horizontally(card, screen.query_one("#projects_brand"))
+                self.assert_centered_horizontally(open_project, card)
+                self.assertLessEqual(
+                    open_project.region.bottom, screen.query_one("#projects_keys").region.y
+                )
+                await pilot.press("slash")
+                self.assertIs(app.focused, open_project)
+                await pilot.press("enter")
+                for _ in range(100):
+                    if isinstance(app.screen, ui.ProjectTasksScreen):
+                        break
+                    await pilot.pause(0.02)
+                self.assertEqual(app.screen.context.project_id, "one")
+                await pilot.press("escape")
+                self.assertIs(app.screen, screen)
+                self.assertTrue(card.display)
+                self.assertIs(app.focused, open_project)
+        self.assertEqual(self.context.tasks_file.read_bytes(), before)
+
+    async def test_single_bad_registration_remains_diagnostic_not_welcome(self):
+        registry = self.root / "projects"
+        (registry / "sandbox.json").unlink()
+        (registry / "one.json").write_text("bad config")
+        app = ui.TasksUI(menu=True)
+        async with app.run_test(size=(60, 18)) as pilot:
+            screen = await self.loaded(pilot)
+            self.assertFalse(screen.query_one("#projects-welcome").display)
+            self.assertFalse(screen.query_one("#projects-single").display)
+            table = screen.query_one(DataTable)
+            self.assertTrue(table.display)
+            self.assertIn("Bad config", str(table.get_row("one")[2]))
+            await pilot.press("enter")
+            await self.loaded(pilot)
+            self.assertIs(app.screen, screen)
+
+    async def test_single_queue_lost_after_open_is_revalidated_then_reported(self):
+        (self.root / "projects" / "sandbox.json").unlink()
+        app = ui.TasksUI(menu=True)
+        async with app.run_test(size=(60, 18)) as pilot:
+            screen = await self.loaded(pilot)
+            self.assertTrue(screen.query_one("#projects-single").display)
+            self.context.tasks_file.unlink()
+            await pilot.press("enter")
+            await self.loaded(pilot)
+            self.assertIs(app.screen, screen)
+            self.assertIn("not synchronized", str(screen.query_one("#projects_status").render()))
+            await pilot.press("u")
+            screen = await self.loaded(pilot)
+            self.assertFalse(screen.query_one("#projects-welcome").display)
+            self.assertFalse(screen.query_one("#projects-single").display)
+            table = screen.query_one(DataTable)
+            self.assertTrue(table.display)
+            self.assertIn("Not synced", str(table.get_row("one")[2]))
+
+    async def test_registry_read_error_does_not_offer_first_project_setup(self):
+        registry = self.root / "projects"
+        registry.rename(self.root / "projects-saved")
+        registry.write_text("not a directory")
+        app = ui.TasksUI(menu=True)
+        async with app.run_test(size=(60, 18)) as pilot:
+            screen = await self.loaded(pilot)
+            self.assertTrue(screen.listing.error)
+            self.assertFalse(screen.query_one("#projects-welcome").display)
+            self.assertFalse(screen.query_one("#projects-single").display)
+            self.assertTrue(screen.query_one("#projects_status").display)
+            await pilot.press("enter")
+            self.assertIs(app.screen, screen)
