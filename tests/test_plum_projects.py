@@ -40,30 +40,36 @@ class PlumProjectsTests(ProjectCase, unittest.IsolatedAsyncioTestCase):
             await pilot.pause(0.02)
         self.fail("Projects did not load")
 
-    async def test_heading_groups_with_filter_and_spaced_rows_can_collapse(self):
+    async def test_brand_groups_with_filter_and_adapts_without_losing_selection(self):
         app = ui.TasksUI(menu=True)
         async with app.run_test(size=(110, 31)) as pilot:
             screen = await self.loaded(pilot)
             tab = screen.query_one(DataTable)
-            heading = screen.query_one("#projects_heading", Static)
+            brand = screen.query_one("#projects_brand", Static)
             field = screen.query_one(Input)
             keys = screen.query_one("#projects_keys", Static)
-            self.assertEqual(heading.region.height, 1)
-            self.assertEqual(str(heading.render()), "Projects")
+            self.assertEqual(brand.region.height, 3)
+            text = str(brand.render())
+            self.assertIn("╭────●", text)
+            self.assertIn("├──●  FlowForge", text)
+            self.assertEqual(text.splitlines()[-1].strip(), "●")
+            self.assertFalse(screen.query("#projects_heading"))
+            self.assertFalse(screen.query("#projects_eyebrow"))
             self.assertIn(
                 "Projects", str(screen.query_one("#projects_breadcrumb", Static).render())
             )
-            self.assertEqual(field.region.y - heading.region.bottom, 1)
-            self.assertEqual(field.region.x, heading.region.x)
-            self.assertEqual(field.region.width, heading.region.width)
-            self.assertFalse(screen.query("#projects_eyebrow"))
-            self.assertFalse(screen.query("#projects_intro"))
+            self.assertEqual(field.region.y - brand.region.bottom, 1)
+            self.assertEqual(field.region.x, brand.region.x)
+            self.assertEqual(field.region.width, brand.region.width)
+            self.assertGreaterEqual(brand.region.width / 110, 0.67)
+            self.assertLessEqual(brand.region.width / 110, 0.71)
             await pilot.resize_terminal(110, 40)
             center = screen.query_one("#project_center")
             group = screen.query_one("#project_switcher")
             self.assertLess(
                 group.region.y + group.region.height / 2, center.region.y + center.region.height / 2
             )
+            self.assertEqual(brand.region.y, 7)
             await pilot.resize_terminal(110, 31)
             self.assertFalse(screen.query_one("#projects_rule").display)
             self.assertIn("─", str(tab.get_row("one")[0]))
@@ -73,9 +79,9 @@ class PlumProjectsTests(ProjectCase, unittest.IsolatedAsyncioTestCase):
             await pilot.resize_terminal(60, 18)
             self.assertIs(app.focused, field)
             self.assertEqual(field.value, "san")
-            self.assertEqual(heading.region.height, 1)
-            self.assertEqual(str(heading.render()), "Projects")
-            self.assertEqual(field.region.y, heading.region.bottom)
+            self.assertEqual(brand.region.height, 1)
+            self.assertEqual(str(brand.render()), "╭──●  FlowForge")
+            self.assertEqual(field.region.y, brand.region.bottom)
             self.assertTrue(screen.query_one("#projects_rule").display)
             self.assertNotIn("─", str(tab.get_row("sandbox")[0]))
             self.assertIn("›", str(tab.get_row("sandbox")[0]))
@@ -115,9 +121,45 @@ class PlumProjectsTests(ProjectCase, unittest.IsolatedAsyncioTestCase):
                     await pilot.resize_terminal(*size)
                     self.assertLessEqual(badge.region.bottom, keys.region.y)
                     self.assertLess(keys.region.y, size[1])
-                    heading = screen.query_one("#projects_heading", Static)
-                    self.assertEqual(heading.region.height, 1)
+                    brand = screen.query_one("#projects_brand", Static)
+                    self.assertEqual(brand.region.height, 1 if size[1] < 24 else 3)
                 await pilot.press("?")
                 self.assertIsInstance(app.screen, navigation.NavigationHelp)
                 await pilot.press("escape")
                 self.assertIs(app.screen, screen)
+
+    async def test_attention_remains_visible_with_a_long_project_list(self):
+        for index in range(12):
+            name = f"project-{index:02}"
+            directory = self.base / name
+            directory.mkdir()
+            queue = directory / "tasks.jsonl"
+            queue.write_text("")
+            self.register(name, directory, tasks_file=queue)
+        items = tuple(
+            Item(("one", None, "task", status), "one", "task", status, "Fixture")
+            for status in ("Decision pending", "active", "failed")
+        )
+        with mock.patch.object(navigation, "load_attention", return_value=Section(items, "")):
+            app = ui.TasksUI(menu=True)
+            async with app.run_test(size=(110, 28)) as pilot:
+                screen = await self.loaded(pilot)
+                badge = screen.query_one("#projects_attention", Static)
+                for _ in range(100):
+                    if badge.display:
+                        break
+                    await pilot.pause(0.02)
+                table = screen.query_one(DataTable)
+                for size in ((110, 28), (110, 34), (110, 40), (60, 18)):
+                    await pilot.resize_terminal(*size)
+                    self.assertGreater(badge.region.height, 0)
+                    self.assertLessEqual(
+                        badge.region.bottom, screen.query_one("#projects_keys").region.y
+                    )
+                    self.assertLessEqual(
+                        badge.region.bottom, screen.query_one("#project_center").region.bottom
+                    )
+                    self.assertIn("1 decision pending", str(badge.render()))
+                    self.assertIn("1 active records", str(badge.render()))
+                    self.assertIn("1 failed attempt", str(badge.render()))
+                    self.assertEqual(table.max_scroll_x, 0)

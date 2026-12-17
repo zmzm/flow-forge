@@ -242,7 +242,7 @@ class ProjectFilter(Input):
 
 
 # Fixed-grid terminals cannot select a larger point size for one label.
-_PROJECT_COLUMN_WIDTH = 28
+_DEFAULT_PROJECT_WIDTH = 28
 _TASK_COUNT_WIDTH = 7
 _QUEUE_COLUMN_WIDTH = 17
 
@@ -255,17 +255,20 @@ class ProjectsScreen(Screen):
         border-bottom: solid $plum-divider;
     }
     #projects_breadcrumb { width: 1fr; }
+    #projects_theme_label { width: auto; color: $plum-muted; display: none; }
     #project_center { height: 1fr; min-height: 0; padding: 0 1; align: center middle; }
     #project_switcher { width: 100%; max-width: 58; height: auto; max-height: 100%; }
-    #projects_heading {
-        height: 1; margin-bottom: 1; padding: 0 1;
-        border-left: solid $accent; color: $text; text-style: bold;
+    #projects_brand {
+        height: 3; margin-bottom: 1; color: $text; content-align: center middle;
     }
     #projects_filter { height: 3; margin: 0 0 1 0; color: $text;
         background: $background; border: round $plum-divider; }
     #projects_filter:focus { border: round $accent; }
     #projects_filter > .input--placeholder { color: $plum-muted; }
-    #projects_table { height: auto; min-height: 3; max-height: 5; background: $surface; }
+    #projects_table {
+        height: auto; min-height: 3; max-height: 5; background: $surface;
+        overflow-x: hidden; scrollbar-size-vertical: 1;
+    }
     #projects_table > .datatable--header { background: $surface; color: $plum-muted; }
     #projects_table > .datatable--cursor { background: $plum-selection; color: $text; text-style: bold; }
     #projects_table:focus > .datatable--cursor { background: $plum-selection; color: $text; }
@@ -279,11 +282,15 @@ class ProjectsScreen(Screen):
         height: 2; padding: 0 2; border-top: solid $plum-divider;
         background: $surface; color: $plum-muted; text-wrap: nowrap;
     }
-    ProjectsScreen.-tall #project_center { padding: 0 1 6 1; }
+    ProjectsScreen.-desktop #project_switcher { width: 70%; min-width: 58; max-width: 108; }
+    ProjectsScreen.-spaced #project_center { align: center top; padding: 4 1 0 1; }
+    ProjectsScreen.-tall #project_center { padding: 5 1 0 1; }
     ProjectsScreen.-spaced #projects_table { max-height: 10; }
     ProjectsScreen.-spaced #projects_rule { display: none; }
     ProjectsScreen.-spaced #projects_attention { padding: 1; max-height: 4; }
-    ProjectsScreen.-small #projects_heading { margin-bottom: 0; }
+    ProjectsScreen.-dense #project_center { padding: 3 1 0 1; }
+    ProjectsScreen.-dense #projects_table { max-height: 7; }
+    ProjectsScreen.-small #projects_brand { height: 1; margin-bottom: 0; }
     ProjectsScreen.-small #projects_filter { margin-bottom: 0; }
     ProjectsScreen.-small #projects_table { max-height: 5; }
     ProjectsScreen.-small #projects_attention { margin-top: 0; }
@@ -316,14 +323,17 @@ class ProjectsScreen(Screen):
         self._refresh_on_resume = False
         self._opening = False
         self._spaced_rows = False
+        self._project_width = _DEFAULT_PROJECT_WIDTH
+        self._applied_project_width = 0
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="projects_bar"):
             yield Static(
                 f"[{COLOR_FOCUS}]■[/] [b]FlowForge[/b] / Projects", id="projects_breadcrumb"
             )
+            yield Static("MIDNIGHT PLUM / 01", id="projects_theme_label")
         with Center(id="project_center"), Vertical(id="project_switcher"):
-            yield Static("Projects", id="projects_heading")
+            yield Static(self._brand_mark(compact=False), id="projects_brand")
             yield ProjectFilter(placeholder="/  Type to filter projects…", id="projects_filter")
             yield DataTable(
                 id="projects_table", cursor_type="row", cursor_foreground_priority="renderable"
@@ -335,14 +345,41 @@ class ProjectsScreen(Screen):
             yield Static("", id="projects_attention")
         yield Static("", id="projects_keys")
 
+    def _brand_mark(self, *, compact: bool) -> Text:
+        # The README's circuit-board F, simplified to standard terminal cells.
+        theme = self.app.current_theme
+        line = theme.accent or theme.primary
+        node = theme.variables["plum-info"]
+        wordmark = Text("  Flow", style="bold").append("Forge", style=f"bold {node}")
+        mark = Text(no_wrap=True, end="")
+        if compact:
+            return mark.append("╭──", style=line).append("●", style=node).append_text(wordmark)
+        width = len("├──●") + len(wordmark)
+        return (
+            mark.append("╭────", style=line)
+            .append("●", style=node)
+            .append(" " * (width - len("╭────●")) + "\n")
+            .append("├──", style=line)
+            .append("●", style=node)
+            .append_text(wordmark)
+            .append("\n")
+            .append("●", style=node)
+            .append(" " * (width - 1))
+        )
+
     def on_mount(self) -> None:
         table = self.query_one(DataTable)
-        table.add_column("PROJECT", key="project", width=_PROJECT_COLUMN_WIDTH)
-        table.add_column("TASKS", width=_TASK_COUNT_WIDTH)
-        table.add_column("QUEUE", width=_QUEUE_COLUMN_WIDTH)
+        if not table.columns:
+            self._add_columns(table)
         table.focus()
         self.query_one("#projects_attention", Static).display = False
         self.action_refresh()
+
+    def _add_columns(self, table: DataTable) -> None:
+        table.add_column("PROJECT", key="project", width=self._project_width)
+        table.add_column("TASKS", width=_TASK_COUNT_WIDTH)
+        table.add_column("QUEUE", width=_QUEUE_COLUMN_WIDTH)
+        self._applied_project_width = self._project_width
 
     def _render_keys(self) -> None:
         small = self.has_class("-small")
@@ -357,14 +394,26 @@ class ProjectsScreen(Screen):
         self.query_one("#projects_keys", Static).update(keys)
 
     def on_resize(self, event: events.Resize) -> None:
-        small = event.size.height < 24 or event.size.width < 58
+        width = event.size.width
+        small = event.size.height < 24 or width < 58
         spaced = event.size.height >= 28 and not small
+        desktop = width >= 84
         self.set_class(small, "-small")
         self.set_class(spaced, "-spaced")
+        self.set_class(desktop, "-desktop")
         self.set_class(spaced and event.size.height >= 35, "-tall")
+        self.set_class(spaced and event.size.height < 35, "-dense")
+        self.query_one("#projects_brand", Static).update(self._brand_mark(compact=small))
+        self.query_one("#projects_theme_label", Static).display = (
+            width >= 95 and self.app.current_theme.name == "midnight-plum"
+        )
         self._render_keys()
-        if spaced != self._spaced_rows:
+        body_width = min(max((width - 2) * 70 // 100, 58), 108) if desktop else min(width - 2, 58)
+        # Three pairs of cell paddings plus a slim scrollbar on wider tables.
+        columns = max(body_width - _TASK_COUNT_WIDTH - _QUEUE_COLUMN_WIDTH - 7, 8)
+        if spaced != self._spaced_rows or columns != self._project_width:
             self._spaced_rows = spaced
+            self._project_width = columns
             self._render_listing()
 
     def set_loading(self, loading: bool) -> None:
@@ -490,10 +539,12 @@ class ProjectsScreen(Screen):
         return value
 
     def _project_label(self, project: str, selected: bool) -> Text:
-        label = Text(("› " if selected else "  ") + project, no_wrap=True, overflow="ellipsis")
+        accent = "▏› " if selected and self._spaced_rows else "› " if selected else ""
+        padding = " " * ((3 if self._spaced_rows else 2) - len(accent))
+        label = Text(accent + padding + project, no_wrap=True, overflow="ellipsis")
         if selected:
-            label.stylize(COLOR_FOCUS, 0, 1)
-        return self._project_cell(label, _PROJECT_COLUMN_WIDTH)
+            label.stylize(self.app.current_theme.primary, 0, len(accent))
+        return self._project_cell(label, self._project_width)
 
     def _render_listing(self, *, disappeared: bool = False, keep_scroll: bool = True) -> None:
         table = self.query_one(DataTable)
@@ -507,7 +558,10 @@ class ProjectsScreen(Screen):
         self._fallback = visible[index].project_id if visible and match is None else None
         if selected is None and visible:
             self._selection = visible[index].project_id
-        table.clear()
+        columns_changed = self._applied_project_width != self._project_width
+        table.clear(columns=columns_changed)
+        if columns_changed:
+            self._add_columns(table)
         self._marked = visible[index].project_id if visible else None
         for i, row in enumerate(visible):
             table.add_row(
