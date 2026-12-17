@@ -257,9 +257,10 @@ class ProjectsScreen(Screen):
     #projects_breadcrumb { width: 1fr; }
     #project_center { height: 1fr; min-height: 0; padding: 0 1; align: center middle; }
     #project_switcher { width: 100%; max-width: 58; height: auto; max-height: 100%; }
-    #projects_eyebrow { height: 1; color: $accent; text-style: bold; }
-    #projects_heading { height: 3; color: $text; text-style: bold; content-align: left middle; }
-    #projects_intro { height: 1; color: $plum-muted; margin: 0 0 1 0; }
+    #projects_heading {
+        height: 1; margin-bottom: 1; padding: 0 1;
+        border-left: solid $accent; color: $text; text-style: bold;
+    }
     #projects_filter { height: 3; margin: 0 0 1 0; color: $text;
         background: $background; border: round $plum-divider; }
     #projects_filter:focus { border: round $accent; }
@@ -278,14 +279,11 @@ class ProjectsScreen(Screen):
         height: 2; padding: 0 2; border-top: solid $plum-divider;
         background: $surface; color: $plum-muted; text-wrap: nowrap;
     }
-    ProjectsScreen.-spaced #projects_eyebrow { margin-bottom: 1; }
-    ProjectsScreen.-spaced #projects_intro { margin: 1 0 1 0; }
+    ProjectsScreen.-tall #project_center { padding: 0 1 6 1; }
     ProjectsScreen.-spaced #projects_table { max-height: 10; }
     ProjectsScreen.-spaced #projects_rule { display: none; }
     ProjectsScreen.-spaced #projects_attention { padding: 1; max-height: 4; }
-    ProjectsScreen.-small #projects_eyebrow,
-    ProjectsScreen.-small #projects_intro { display: none; }
-    ProjectsScreen.-small #projects_heading { height: 1; }
+    ProjectsScreen.-small #projects_heading { margin-bottom: 0; }
     ProjectsScreen.-small #projects_filter { margin-bottom: 0; }
     ProjectsScreen.-small #projects_table { max-height: 5; }
     ProjectsScreen.-small #projects_attention { margin-top: 0; }
@@ -325,9 +323,7 @@ class ProjectsScreen(Screen):
                 f"[{COLOR_FOCUS}]■[/] [b]FlowForge[/b] / Projects", id="projects_breadcrumb"
             )
         with Center(id="project_center"), Vertical(id="project_switcher"):
-            yield Static("PROJECT SWITCHER", id="projects_eyebrow")
-            yield Static("PROJECTS", id="projects_heading")
-            yield Static("Find a project and open its task queue.", id="projects_intro")
+            yield Static("Projects", id="projects_heading")
             yield ProjectFilter(placeholder="/  Type to filter projects…", id="projects_filter")
             yield DataTable(
                 id="projects_table", cursor_type="row", cursor_foreground_priority="renderable"
@@ -365,7 +361,7 @@ class ProjectsScreen(Screen):
         spaced = event.size.height >= 28 and not small
         self.set_class(small, "-small")
         self.set_class(spaced, "-spaced")
-        self.query_one("#projects_heading", Static).update("Projects" if small else "PROJECTS")
+        self.set_class(spaced and event.size.height >= 35, "-tall")
         self._render_keys()
         if spaced != self._spaced_rows:
             self._spaced_rows = spaced
