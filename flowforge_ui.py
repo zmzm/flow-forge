@@ -15,9 +15,11 @@ from typing import Any, cast
 
 from rich.markup import escape
 from rich.text import Text
+from textual import events
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.coordinate import Coordinate
+from textual.geometry import Size
 from textual.screen import ModalScreen, Screen
 from textual.widgets import (
     Button,
@@ -674,6 +676,25 @@ class WorkspaceDetails(Static):
         self.update(content)
 
 
+class WorkspaceTaskTable(DataTable[Text]):
+    """Fit the single task column without touching rows or cursor on resize."""
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.fit_task_column()
+
+    def fit_task_column(self) -> None:
+        padding = self.cell_padding * 2
+        viewport_width = self.scrollable_content_region.width
+        if not self.columns or viewport_width <= padding:
+            return
+        column = next(iter(self.columns.values()))
+        width = viewport_width - padding
+        if column.width != width:
+            column.width = width
+            self.virtual_size = Size(viewport_width, self.virtual_size.height)
+            self.notify_style_update()
+
+
 class ProjectTasksScreen(Screen):
     DEFAULT_CSS = """
     ProjectTasksScreen {
@@ -708,7 +729,9 @@ class ProjectTasksScreen(Screen):
         height: 3; margin: 1 0; padding: 0 1; background: $surface;
         border: round $plum-divider;
     }
-    #tasks_table { height: 1fr; background: $background; overflow-x: hidden; }
+    #tasks_table {
+        height: 1fr; background: $background; overflow-x: hidden; scrollbar-gutter: stable;
+    }
     #tasks_table, #details_panel {
         scrollbar-background: $background;
         scrollbar-color: $plum-divider;
@@ -799,7 +822,7 @@ class ProjectTasksScreen(Screen):
             with Vertical(id="table_panel"):
                 yield Static("", id="task_count")
                 yield Static("", id="task_filter_hint")
-                yield DataTable(
+                yield WorkspaceTaskTable(
                     id="tasks_table", show_header=False, cursor_foreground_priority="renderable"
                 )
             with VerticalScroll(id="details_panel"):
@@ -814,9 +837,10 @@ class ProjectTasksScreen(Screen):
         yield Footer()
 
     def on_mount(self) -> None:
-        table = self.query_one("#tasks_table", DataTable)
+        table = self.query_one(WorkspaceTaskTable)
         table.cursor_type = "row"
-        table.add_column("Task", width=28)
+        table.add_column("Task", width=1)
+        table.call_after_refresh(table.fit_task_column)
         self.query_one("#events_feed", RichLog).can_focus = False
         self._update_events_header()
         self.set_interval(0.15, self._tick_spinner)
@@ -1399,7 +1423,7 @@ class ProjectTasksScreen(Screen):
         if self.has_class("roomy-workspace"):
             glyph = {"done": "+", "failed": "×", "running": "!", "blocked": "!"}.get(status, "·")
             theme = self.app.current_theme
-            cell.append(("▎ " if selected else "  ") + task_id, style=f"bold {theme.primary}")
+            cell.append("  " + task_id, style=f"bold {theme.primary}")
             cell.append("\n" + ("› " if selected else "  ") + title)
             cell.append(f"\n  {glyph} {status.upper()}", style=f"bold {status_color(status)}")
             if not selected:

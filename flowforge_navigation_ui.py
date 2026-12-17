@@ -242,27 +242,6 @@ class ProjectFilter(Input):
 
 
 # Fixed-grid terminals cannot select a larger point size for one label.
-# Six pixel rows packed into half blocks give the hero a genuine size hierarchy.
-_PROJECTS_GLYPHS = (
-    ("1110", "1001", "1001", "1110", "1000", "1000"),  # P
-    ("000", "000", "101", "110", "100", "100"),  # r
-    ("000", "000", "111", "101", "101", "111"),  # o
-    ("001", "000", "001", "001", "001", "110"),  # j
-    ("0000", "0000", "0110", "1111", "1000", "0111"),  # e
-    ("000", "000", "111", "100", "100", "111"),  # c
-    ("010", "010", "111", "010", "010", "011"),  # t
-    ("0000", "0000", "0111", "0110", "0011", "1110"),  # s
-)
-_HALF_BLOCKS = {"00": " ", "10": "▀", "01": "▄", "11": "█"}
-_PROJECTS_HERO = "\n".join(
-    " ".join(
-        "".join(
-            _HALF_BLOCKS[top + bottom] for top, bottom in zip(glyph[i], glyph[i + 1], strict=True)
-        )
-        for glyph in _PROJECTS_GLYPHS
-    ).rstrip()
-    for i in range(0, 6, 2)
-)
 _PROJECT_COLUMN_WIDTH = 28
 _TASK_COUNT_WIDTH = 7
 _QUEUE_COLUMN_WIDTH = 17
@@ -279,7 +258,7 @@ class ProjectsScreen(Screen):
     #project_center { height: 1fr; min-height: 0; padding: 0 1; align: center middle; }
     #project_switcher { width: 100%; max-width: 58; height: auto; max-height: 100%; }
     #projects_eyebrow { height: 1; color: $accent; text-style: bold; }
-    #projects_heading { height: 3; color: $text; }
+    #projects_heading { height: 3; color: $text; text-style: bold; content-align: left middle; }
     #projects_intro { height: 1; color: $plum-muted; margin: 0 0 1 0; }
     #projects_filter { height: 3; margin: 0 0 1 0; color: $text;
         background: $background; border: round $plum-divider; }
@@ -347,7 +326,7 @@ class ProjectsScreen(Screen):
             )
         with Center(id="project_center"), Vertical(id="project_switcher"):
             yield Static("PROJECT SWITCHER", id="projects_eyebrow")
-            yield Static(Text(_PROJECTS_HERO), id="projects_heading")
+            yield Static("PROJECTS", id="projects_heading")
             yield Static("Find a project and open its task queue.", id="projects_intro")
             yield ProjectFilter(placeholder="/  Type to filter projects…", id="projects_filter")
             yield DataTable(
@@ -386,9 +365,7 @@ class ProjectsScreen(Screen):
         spaced = event.size.height >= 28 and not small
         self.set_class(small, "-small")
         self.set_class(spaced, "-spaced")
-        self.query_one("#projects_heading", Static).update(
-            Text("Projects", style="bold") if small else Text(_PROJECTS_HERO)
-        )
+        self.query_one("#projects_heading", Static).update("Projects" if small else "PROJECTS")
         self._render_keys()
         if spaced != self._spaced_rows:
             self._spaced_rows = spaced

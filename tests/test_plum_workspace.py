@@ -17,6 +17,8 @@ except ImportError:
     DataTable = None
 
 if DataTable is not None:
+    from rich.cells import cell_len
+
     import flowforge_ui as ui
 
 
@@ -93,6 +95,62 @@ class PlumWorkspaceTests(ProjectCase, unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(tasks.has_class("show-logs"))
                 self.assertEqual(table.cursor_row, 1)
         self.assertEqual(self.context.tasks_file.read_bytes(), before)
+
+    async def test_task_titles_ellipsize_at_the_current_pane_edge_in_terminal_cells(self):
+        rows = storage.read_tasks_jsonl(self.context.tasks_file)
+        ascii_title = "Verify webhook request signatures across retries"
+        wide_title = "確認任務在執行失敗後能夠重新整理狀態" * 4
+        rows[0]["title"] = ascii_title
+        rows[1]["title"] = wide_title
+        rows += [
+            {**rows[0], "id": f"other-{index}", "source_key": f"other-{index}"}
+            for index in range(142)
+        ]
+        storage.write_tasks_jsonl(self.context.tasks_file, rows)
+        app = ui.TasksUI(self.context)
+        async with app.run_test(size=(200, 36)) as pilot:
+            tasks = app.screen
+            table = tasks.query_one(DataTable)
+            table.scroll_to(y=0, animate=False)
+            await pilot.pause()
+            self.assertEqual(table.row_count, 144)
+            self.assertIn(ascii_title, table.render_line(1).text)
+            self.assertNotIn("▎", table.render_line(0).text)
+            self.assertIn("›", table.render_line(1).text)
+            self.assertEqual(table.virtual_size.width, table.scrollable_content_region.width)
+            self.assertEqual(table.max_scroll_x, 0)
+            self.assertFalse(table.show_horizontal_scrollbar)
+            with (
+                mock.patch.object(table, "clear", wraps=table.clear) as clear,
+                mock.patch.object(table, "update_cell_at", wraps=table.update_cell_at) as update,
+            ):
+                await pilot.press("down")
+                clear.assert_not_called()
+                self.assertEqual(update.call_count, 2)
+            line = table.render_line(5).text.rstrip()
+            self.assertIn(wide_title[:12], line)
+            self.assertTrue(line.endswith("…"))
+            self.assertLessEqual(cell_len(line), table.scrollable_content_region.width)
+            self.assertGreaterEqual(cell_len(line), table.scrollable_content_region.width - 3)
+            self.assertIn("FAILED", table.render_line(6).text)
+            await pilot.resize_terminal(110, 31)
+            await pilot.pause()
+            less_wide = table.render_line(5).text.rstrip()
+            self.assertTrue(less_wide.endswith("…"))
+            self.assertLess(cell_len(less_wide), cell_len(line))
+            self.assertEqual(table.cursor_row, 1)
+            await pilot.resize_terminal(60, 18)
+            await pilot.pause()
+            compact = table.render_line(3).text.rstrip()
+            self.assertTrue(compact.endswith("…"))
+            self.assertLessEqual(cell_len(compact), table.scrollable_content_region.width)
+            self.assertEqual(table.cursor_row, 1)
+            self.assertFalse(table.show_horizontal_scrollbar)
+            self.assertEqual(table.max_scroll_x, 0)
+            await pilot.resize_terminal(200, 36)
+            await pilot.pause()
+            self.assertEqual(table.cursor_row, 1)
+            self.assertEqual(table.render_line(5).text.rstrip(), line)
 
     async def test_text_filter_uses_local_title_and_does_not_dispatch_hotkeys(self):
         before = self.context.tasks_file.read_bytes()

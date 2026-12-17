@@ -51,7 +51,7 @@ class PlumProjectsTests(ProjectCase, unittest.IsolatedAsyncioTestCase):
             field = screen.query_one(Input)
             keys = screen.query_one("#projects_keys", Static)
             self.assertEqual(heading.region.height, 3)
-            self.assertIn("█", str(heading.render()))
+            self.assertEqual(str(heading.render()), "PROJECTS")
             self.assertIn(
                 "Projects", str(screen.query_one("#projects_breadcrumb", Static).render())
             )
@@ -66,7 +66,7 @@ class PlumProjectsTests(ProjectCase, unittest.IsolatedAsyncioTestCase):
             self.assertIs(app.focused, field)
             self.assertEqual(field.value, "san")
             self.assertEqual(heading.region.height, 1)
-            self.assertIn("Projects", str(heading.render()))
+            self.assertEqual(str(heading.render()), "Projects")
             self.assertTrue(screen.query_one("#projects_rule").display)
             self.assertNotIn("─", str(tab.get_row("sandbox")[0]))
             self.assertIn("›", str(tab.get_row("sandbox")[0]))
