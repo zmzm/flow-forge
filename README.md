@@ -168,10 +168,10 @@ Legacy `watch-task.py --json` output uses schema version 1 and includes lock sta
 
 ## Terminal UI
 
-Open `./flowforge ui` for the Mole-inspired main menu → Projects → project tasks.
+Open `./flowforge ui` for the Mole-inspired Projects list. Enter opens a project’s tasks.
 Use `./flowforge ui --project NAME` or `--project-config FILE` to open tasks directly.
 `python3 tasks-ui.py` keeps its legacy environment-based startup and also accepts
-explicit project selection. The new menu requires no legacy project variables.
+explicit project selection. The Projects view requires no legacy project variables.
 
 Arrow keys select, Enter opens, Esc goes back, and `?` opens help. Returning retains
 each project's task selection, filter, scroll and event feed. Projects shows actual
@@ -179,10 +179,11 @@ queue read access or individual errors; runtime health remains unknown. `u` refr
 or retries. Directory projects need an explicit `flowforge sync --project NAME`
 before their tasks can open; browsing never synchronizes or starts work.
 
-The main menu also offers read-only Tasks, Agents, Runs, Approvals and
-Integrations views across registered projects. Queue state is not scheduler
-readiness; local integration data is not an online check. For actions, open
-the existing project task screen. See the
+In a registered project, `h` opens recorded attempts for the selected task and
+`i` opens local project settings and integrations. The Projects list shows
+Attention only when there are recorded runs or decisions worth surfacing;
+`a` opens those records. A recorded active run is not a live check, and local
+integration data does not prove connectivity. See the
 [TUI direction and acceptance requirements](docs/superpowers/specs/2026-12-06-flowforge-platform-tui-direction.md)
 and the [platform task board](https://trello.com/b/zYlLxIj2/flowforge-agent-platform)
 for the broader platform direction. The screenshot below shows the task view.
@@ -198,6 +199,8 @@ The TUI provides a task table with status filters, task details, a live run head
 | `r` | Run selected task |
 | `s` | Stop active run |
 | `e` | Edit task workflow, agents and run steps |
+| `h` | View the selected task’s recorded attempts |
+| `i` | Inspect settings and integrations for the current project |
 | `g` | Edit the project workflow copy, or `steps.json` in legacy mode |
 | `f` | Cycle filter (`all/todo/running/failed/done`) |
 | `u` | Refresh table |

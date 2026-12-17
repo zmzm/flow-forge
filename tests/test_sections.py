@@ -160,8 +160,29 @@ class SectionTests(ProjectCase):
             self.assertEqual(result["action"], "verify_result")
             verify.assert_not_called()
 
+    def test_attention_only_latest_scoped_run_and_partial_coverage(self):
+        scope = sections.project_scope(self.context)
+
+        def item(project, task, attempt, status):
+            return sections.Item((project, scope, task, attempt), project, task, status, "details")
+
+        failed = item("one", "same", "run-1", "failed")
+        superseded = item("two", "same", "old", "active")
+        done = item("two", "same", "new", "succeeded")
+        decision = item("two", "same", "decision-1", "Decision pending")
+        runs = sections.Section((failed, done, superseded), "", incomplete=True)
+        approvals = sections.Section((decision,), "")
+        with mock.patch.object(sections, "load_section", side_effect=[runs, approvals]):
+            summary = sections.load_attention()
+        self.assertEqual(summary.items, (decision, failed))
+        self.assertTrue(summary.incomplete)
+        self.assertIn("could not be checked", summary.message)
+
     def test_trello_projection_does_not_render_secrets(self):
-        self.assertEqual(sections.load_section("Integrations").items[0].status, "Not configured")
+        self.assertEqual(
+            sections.load_project_section("Integrations", self.context, None).items[1].status,
+            "Not configured",
+        )
         data = {
             "confirmed": True,
             "mapping": {"secret": "do-not-render"},
@@ -171,7 +192,7 @@ class SectionTests(ProjectCase):
             mock.patch.object(sections.State, "open"),
             mock.patch.object(sections, "integration_status", return_value=data),
         ):
-            row = sections.load_section("Integrations").items[0]
+            row = sections.load_project_section("Integrations", self.context, None).items[1]
             self.assertIn("conflict: 1", row.details)
             self.assertIn("Pending imports: 1", row.details)
             self.assertNotIn("do-not-render", str(row))

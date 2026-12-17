@@ -53,6 +53,7 @@ class Item:
 class Section:
     items: tuple[Item, ...]
     message: str
+    incomplete: bool = False
 
 
 def _profile(context: RuntimeContext, task: Task | None) -> tuple[str, str]:
@@ -121,7 +122,13 @@ def _validate_attempt(task_id: str, entry: Task, binding: IdentityBinding | None
             raise ValueError("Pilot root outside this attempt")
 
 
-def _project_items(section: str, project: RegistrationView) -> list[Item]:
+def _project_items(
+    section: str,
+    project: RegistrationView,
+    *,
+    selected_task: str | None = None,
+    verify_runs: bool = True,
+) -> list[Item]:
     context = project.context
     if context is None or project.error_reason or context.project_id != project.registration:
         raise ValueError("Invalid project")
@@ -144,7 +151,33 @@ def _project_items(section: str, project: RegistrationView) -> list[Item]:
         )
 
     if section == "Integrations":
-        return [item("Trello", *_trello(context))]
+        rows = [
+            item(
+                "Project settings",
+                "Read-only",
+                "\n".join(
+                    f"{label}: {_label(str(path))}"
+                    for label, path in (
+                        ("Config", context.config_file),
+                        ("Workspace", context.workspace),
+                        ("Queue", context.tasks_file),
+                        ("Runs directory", context.runs_dir),
+                    )
+                ),
+            )
+        ]
+        try:
+            rows.append(item("Trello", *_trello(context), attempt="trello"))
+        except _READ_ERRORS:
+            rows.append(
+                item(
+                    "Trello",
+                    "Unavailable",
+                    "Local binding could not be verified.",
+                    attempt="trello",
+                )
+            )
+        return rows
     next(context.workspace.iterdir(), None)
     if context.tasks_dir:
         next(context.tasks_dir.iterdir(), None)
@@ -160,6 +193,10 @@ def _project_items(section: str, project: RegistrationView) -> list[Item]:
         ):
             raise ValueError("Incomplete or mismatched task identity")
 
+    if selected_task is not None:
+        tasks = [task for task in tasks if task["id"] == selected_task]
+        if not tasks:
+            raise ValueError("Selected task disappeared")
     if section in {"Runs", "Approvals"}:
         records = validated_runner_records(context, tasks)
         for task_id, entry in records:
@@ -172,7 +209,7 @@ def _project_items(section: str, project: RegistrationView) -> list[Item]:
             snapshot = entry.get("run_snapshot")
             outcome = entry.get("outcome", "unknown")
             source = "Native queue history; no bundle checked"
-            if snapshot is not None and outcome == "succeeded":
+            if verify_runs and snapshot is not None and outcome == "succeeded":
                 if verify_result(entry.get("result_evidence"), snapshot):
                     source = "Verified isolated result bundle"
                 else:
@@ -183,7 +220,7 @@ def _project_items(section: str, project: RegistrationView) -> list[Item]:
             phase = entry["phase"]
             runs.append(
                 item(
-                    _label(task_id),
+                    _label(attempt if selected_task is not None else task_id),
                     phase if phase != "terminal" else outcome,
                     f"Task: {_label(task_id)}\nAttempt: {_label(attempt)}\n"
                     f"Recorded phase: {phase} · Outcome: {outcome}\n"
@@ -243,7 +280,7 @@ def _project_items(section: str, project: RegistrationView) -> list[Item]:
     return rows
 
 
-def load_section(section: str) -> Section:
+def load_section(section: str, *, verify_runs: bool = True) -> Section:
     try:
         # Path.glob can hide access failures. Distinguish an empty registry from a failed read.
         root = config_home()
@@ -253,13 +290,15 @@ def load_section(section: str) -> Section:
             pass
         projects = read_registration_views(root)
     except _READ_ERRORS:
-        return Section((), "Registry unavailable. Check project configuration; u retries.")
+        return Section(
+            (), "Registry unavailable. Check project configuration; u retries.", incomplete=True
+        )
     if not projects:
         return Section((), "No registered projects. Use flowforge project add; u retries.")
     items = []
     for project in projects:
         try:
-            items.extend(_project_items(section, project))
+            items.extend(_project_items(section, project, verify_runs=verify_runs))
         except _READ_ERRORS as error:
             name = _label(project.registration)
             if isinstance(error, PermissionError):
@@ -285,5 +324,57 @@ def load_section(section: str) -> Section:
         "Integrations": "No integrations.",
     }
     return Section(
-        tuple(items), "Enter details · u refresh · Esc back · ? help" if items else empty[section]
+        tuple(items),
+        "Enter details · u refresh · Esc back · ? help" if items else empty[section],
+        incomplete=any(item.status == "Unavailable" for item in items),
     )
+
+
+def load_project_section(section: str, context: RuntimeContext, task_id: str | None) -> Section:
+    try:
+        # Match the exact registration and locators, not a local task ID or a display name.
+        if context.config_file is None:
+            raise ValueError("Project is not registered")
+        view = next(
+            (
+                view
+                for view in read_registration_views(context.config_dir)
+                if view.context is not None
+                and view.registration == context.project_id
+                and project_scope(view.context) == project_scope(context)
+            ),
+            None,
+        )
+        if view is None:
+            raise ValueError("Project registration changed")
+        rows = _project_items(section, view, selected_task=task_id)
+    except _READ_ERRORS as error:
+        if isinstance(error, PermissionError):
+            return Section((), "Read access denied for local project files; u retries.")
+        if isinstance(error, FileNotFoundError):
+            return Section((), "Local workspace or queue is missing; u retries.")
+        return Section((), "Project or task unavailable. Reopen the project and try again.")
+    return Section(
+        tuple(rows),
+        "Enter details · u refresh · Esc back · ? help"
+        if rows
+        else "No native attempts for this task. Legacy history is not interpreted.",
+    )
+
+
+def load_attention() -> Section:
+    # Only current decision evidence and latest recorded active/failed attempt per scoped task.
+    attempts = load_section("Runs", verify_runs=False)
+    decisions = load_section("Approvals")
+    latest: dict[tuple[str, ProjectScope | None, str | None], Item] = {}
+    for attempt in attempts.items:
+        if attempt.key[2] is not None:
+            latest.setdefault(attempt.key[:3], attempt)
+    items = tuple(item for item in decisions.items if item.status == "Decision pending") + tuple(
+        item for item in latest.values() if item.status in {"active", "failed", "timed_out"}
+    )
+    incomplete = attempts.incomplete or decisions.incomplete
+    status = "Enter details · u refresh · Esc back" if items else "No verified attention items."
+    if incomplete:
+        status += " Some projects could not be checked."
+    return Section(items, status, incomplete=incomplete)

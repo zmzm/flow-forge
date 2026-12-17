@@ -63,10 +63,10 @@ See [central defaults](../examples/flowforge-config.json),
 ## Clean setup with two projects
 
 The commands below describe the current project-scoped interface. `flowforge ui`
-opens a keyboard-led main menu and registered project selection. The broader
-[platform TUI](superpowers/specs/2026-12-06-flowforge-platform-tui-direction.md)
-also covers the read-only Tasks, Agents, Runs, Approvals and Integrations views.
-These are not a second scheduler or a second place to make approval decisions.
+opens the keyboard-led Projects list. The
+[platform TUI direction](superpowers/specs/2026-12-06-flowforge-platform-tui-direction.md)
+also covers task, run and integration details. Browsing them is not a second
+scheduler or a second place to make approval decisions.
 
 Supply your existing agent definitions through the import process below first.
 No replacement prompts are bundled or invented. The bundled `steps.json` remains
@@ -93,13 +93,13 @@ python3 /opt/flowforge/tasks-ui.py --project website
 
 | Command | Initial screen |
 | --- | --- |
-| `flowforge ui` | Main menu, including an explicit empty state with no registered projects |
+| `flowforge ui` | Projects list, with an explicit empty state if nothing is registered |
 | `flowforge ui --project NAME` | Selected project's tasks |
 | `flowforge ui --project-config FILE` | Explicit config's tasks, even without registration |
 | `python3 tasks-ui.py` | Legacy tasks using PROJECT_DIR/TASKS_FILE and the existing dotenv rules |
 | `python3 tasks-ui.py --project NAME` | Selected project's tasks, as before |
 
-The new menu does not load legacy project variables or guess a project. With
+The Projects view does not load legacy project variables or guess a project. With
 `flowforge ui`, project-specific CLI overrides require an explicit selector and
 never carry into other projects. This interactive command does not offer `--json`;
 existing machine-readable commands retain their versioned envelopes.
@@ -117,11 +117,12 @@ screen `r` explicitly runs the selection and `s` stops it. While a UI-owned run
 is active, changing project or returning is blocked. Q requests stop and waits
 for attempt finalization and lock release before exiting. This compatible
 foreground lifecycle does not yet implement service-owned background detach.
-In the read-only sections, use arrows to select, Enter for details, Esc to
-return and `u` to refresh local data. Integration status describes local
-records, not reachability; a visible task does not imply authorization
-to run it. Coordinator dispatch and project pause are not available
-through these screens.
+In a registered project’s task screen, `h` opens recorded runs for the selected
+task, and `i` shows local project settings and integrations. `a` on Projects
+opens attention records when present. A recorded active attempt is not a live
+check; integration evidence is local, not a connectivity probe. Enter opens
+details, Esc goes back, and `u` refreshes local data. Coordinator dispatch
+and project pause are not available through these screens.
 
 Use `--project-config /path/project.json` on doctor/sync/run/status/reset/TUI as an
 alternative to registration. Registration fails on an existing id. Inspect/edit

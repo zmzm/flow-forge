@@ -9,18 +9,17 @@ from rich.markup import escape
 from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.timer import Timer
-from textual.widgets import DataTable, Footer, Header, OptionList, Static
-from textual.widgets.option_list import Option
+from textual.widgets import DataTable, Footer, Header, Static
 
 from flowforge_config import RuntimeContext, resolve_context
 from flowforge_navigation import ProjectListing, inspect_project, load_project_overview
-from flowforge_sections import Item, Section, load_section
+from flowforge_sections import Item, Section, load_attention
 
 SECTION_READ_TIMEOUT = 10.0
-MENU_SECTIONS = ("Projects", "Tasks", "Agents", "Runs", "Approvals", "Integrations")
 
 
 class NavigationHelp(ModalScreen[None]):
@@ -37,7 +36,8 @@ class NavigationHelp(ModalScreen[None]):
                 "[b]FlowForge navigation[/b]\n\n"
                 "↑/↓ select · Enter open · Esc back · ? help\n"
                 "Projects: u refresh/retry; full paths in scrollable details.\n"
-                "Global lists: read-only · Enter details · u refresh · Esc back.\n"
+                "Projects: a opens recorded attention items when shown.\n"
+                "Task views: h recorded runs · i settings and integration · Enter details.\n"
                 "Project tasks: f filter · u refresh · e edit · g workflow · r run · s stop\n"
                 "Profiles: w project default · p task override · Enter save · Esc cancel\n\n"
                 "Opening a screen never starts work.\n"
@@ -49,37 +49,6 @@ class NavigationHelp(ModalScreen[None]):
 
     def action_close(self) -> None:
         self.dismiss(None)
-
-
-class MainMenuScreen(Screen):
-    DEFAULT_CSS = """
-    MainMenuScreen { background: #0a0f16; color: #d8e5f5; }
-    #menu_heading { height: 2; margin: 1 2 0 2; }
-    #menu { height: 1fr; max-height: 10; margin: 0 2; border: round #244463; }
-    #menu_status { height: auto; min-height: 2; margin: 1 2; }
-    """
-
-    def __init__(self, on_section: Callable[[str], None]) -> None:
-        super().__init__()
-        self.on_section = on_section
-
-    def compose(self) -> ComposeResult:
-        yield Header()
-        yield Static("[b]FlowForge[/b] / Main menu", id="menu_heading")
-        yield OptionList(
-            *(Option(name, id=name.lower()) for name in MENU_SECTIONS),
-            id="menu",
-        )
-        yield Static(
-            "Projects opens task controls. Other sections are read-only.", id="menu_status"
-        )
-        yield Footer()
-
-    def on_mount(self) -> None:
-        self.query_one(OptionList).focus()
-
-    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        self.on_section(MENU_SECTIONS[event.option_index])
 
 
 class SectionDetails(ModalScreen[None]):
@@ -119,9 +88,11 @@ class SectionScreen(Screen):
     """
     BINDINGS = [("u", "refresh", "Refresh/retry")]
 
-    def __init__(self, section: str) -> None:
+    def __init__(self, section: str, load: Callable[[], Section], location: str = "") -> None:
         super().__init__()
         self.section = section
+        self.load = load
+        self.location = location
         self.snapshot = Section((), "")
         self.loading = False
         self._generation = 0
@@ -130,7 +101,9 @@ class SectionScreen(Screen):
 
     def compose(self) -> ComposeResult:
         yield Header()
-        yield Static(f"FlowForge / {self.section} · Read-only", id="section_heading")
+        yield Static(
+            Text(f"FlowForge / {self.location}{self.section} · Read-only"), id="section_heading"
+        )
         yield DataTable(id="section_table", cursor_type="row")
         yield Static("", id="section_preview")
         yield Static("Loading…", id="section_status")
@@ -140,11 +113,12 @@ class SectionScreen(Screen):
         table = self.query_one(DataTable)
         table.add_column("Project", width=14)
         table.add_column(
-            {"Agents": "Workflow", "Integrations": "Adapter"}.get(self.section, "Task"), width=20
+            {"Task runs": "Attempt", "Settings and integrations": "Settings"}.get(
+                self.section, "Task"
+            ),
+            width=20,
         )
-        table.add_column(
-            {"Agents": "Profile", "Runs": "Recorded", "Tasks": "Queue"}.get(self.section, "Status")
-        )
+        table.add_column("Recorded" if self.section == "Task runs" else "Status")
 
         self.action_refresh()
 
@@ -153,12 +127,16 @@ class SectionScreen(Screen):
         self.query_one("#section_preview", Static).display = not compact
         hint = " · Resize to 60×18" if compact else ""
         self.query_one("#section_heading", Static).update(
-            Text(f"FlowForge / {self.section} · Read-only{hint}")
+            Text(f"FlowForge / {self.location}{self.section} · Read-only{hint}")
         )
 
     def on_screen_resume(self) -> None:
         self.app.sub_title = self.section
         self.query_one(DataTable).focus()
+
+    @property
+    def read_pending(self) -> bool:
+        return self._read_pending
 
     def action_refresh(self) -> None:
         if self._read_pending:
@@ -190,7 +168,7 @@ class SectionScreen(Screen):
 
     def _read(self, generation: int) -> None:
         try:
-            snapshot = load_section(self.section)
+            snapshot = self.load()
         except Exception:
             # A malformed registry must not crash the app or expose raw exception data.
             snapshot = Section((), "Unavailable. Check local configuration; u retries.")
@@ -252,19 +230,29 @@ class ProjectsScreen(Screen):
     #projects_table { height: 1fr; min-height: 3; margin: 0 1; }
     #project_details_panel { height: 6; margin: 0 1; border: round #244463; }
     #project_details { height: auto; }
+    #projects_attention { height: 1; margin: 0 1; }
     #projects_status { height: auto; max-height: 3; min-height: 1; margin: 0 1; }
     """
-    BINDINGS = [("u", "refresh", "Refresh/retry")]
+    BINDINGS = [
+        ("u", "refresh", "Refresh/retry"),
+        Binding("a", "attention", "Attention", show=False),
+    ]
 
-    def __init__(self, on_open: Callable[[RuntimeContext], None]) -> None:
+    def __init__(
+        self, on_open: Callable[[RuntimeContext], None], on_attention: Callable[[], None]
+    ) -> None:
         super().__init__()
         self.on_open = on_open
+        self.on_attention = on_attention
+        self.attention = Section((), "")
+        self._attention_pending = False
         self.listing = ProjectListing(())
         self.loading = False
         self._generation = 0
         self._selection: str | None = None
         self._preferred_config: Path | None = None
         self._refresh_on_resume = False
+        self._opening = False
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -276,20 +264,64 @@ class ProjectsScreen(Screen):
         with VerticalScroll(id="project_details_panel"):
             yield Static("Loading projects…", id="project_details")
         yield Static("Loading projects…", id="projects_status")
+        yield Static("", id="projects_attention")
         yield Footer()
 
     def on_mount(self) -> None:
         table = self.query_one(DataTable)
         table.add_columns("Project", "Tasks", "Read access")
         table.focus()
+        self.query_one("#projects_attention", Static).display = False
         self.action_refresh()
 
     def action_refresh(self) -> None:
+        self._opening = False
         self._generation += 1
         self.loading = True
         self.query_one("#projects_status", Static).update("Loading projects…")
         generation = self._generation
         self.run_worker(lambda: self._read_listing(generation), thread=True)
+
+        self.refresh_attention()
+
+    def refresh_attention(self) -> None:
+        if not self._attention_pending:
+            self._attention_pending = True
+            self.run_worker(self._read_attention, thread=True)
+
+    def action_attention(self) -> None:
+        if (self.attention.items or self.attention.incomplete) and self.is_active:
+            self.on_attention()
+
+    def cancel_open(self) -> None:
+        if self.loading and self._opening:
+            self.action_refresh()
+
+    def _read_attention(self) -> None:
+        try:
+            summary = load_attention()
+        except Exception:
+            summary = Section((), "Could not check attention.", incomplete=True)
+        self.app.call_from_thread(self._apply_attention, summary)
+
+    def _apply_attention(self, summary: Section) -> None:
+        self._attention_pending = False
+        self.attention = summary
+        widgets = self.query("#projects_attention").results(Static)
+        widget = next(iter(widgets), None)
+        if widget is None:
+            return
+        widget.display = bool(summary.items) or summary.incomplete
+        decisions = sum(item.status == "Decision pending" for item in summary.items)
+        active = sum(item.status == "active" for item in summary.items)
+        failed = len(summary.items) - decisions - active
+        if summary.incomplete and not summary.items:
+            widget.update("a Attention unavailable · u retries")
+        else:
+            title = "Attention (partial)" if summary.incomplete else "Attention"
+            widget.update(
+                f"a {title}: {decisions} decisions · {active} active records · {failed} failed"
+            )
 
     def _read_listing(self, generation: int) -> None:
         listing = load_project_overview()
@@ -298,9 +330,11 @@ class ProjectsScreen(Screen):
     def _apply_listing(self, generation: int, listing: ProjectListing) -> None:
         if generation != self._generation:
             return
+        table = next(iter(self.query(DataTable)), None)
+        if table is None:
+            return
         self.loading = False
         self.listing = listing
-        table = self.query_one(DataTable)
         scroll = table.scroll_y
         selected = self._selection
         if self._preferred_config is not None:
@@ -372,6 +406,7 @@ class ProjectsScreen(Screen):
         if self.loading or not 0 <= event.cursor_row < len(self.listing.projects):
             return
         row = self.listing.projects[event.cursor_row]
+        self._opening = True
         self._generation += 1
         self.loading = True
         self.query_one("#projects_status", Static).update("Checking selected project…")
@@ -394,6 +429,7 @@ class ProjectsScreen(Screen):
         if generation != self._generation or not self.is_active:
             return
         self.loading = False
+        self._opening = False
         if error or context is None:
             self.query_one("#projects_status", Static).update(
                 escape(error or "Project unavailable")

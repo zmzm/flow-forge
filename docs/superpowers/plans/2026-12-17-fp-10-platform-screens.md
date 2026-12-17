@@ -1,6 +1,6 @@
 # FP-10: platform screens, read-only first
 
-**Status:** implementation plan. This document does not record delivery or acceptance.
+**Status:** implementation plan and slice handoff. Full FP-10 acceptance is still open.
 
 [FP-10](https://trello.com/c/njpPbtzq) follows the
 [platform TUI direction](../specs/2026-12-06-flowforge-platform-tui-direction.md).
@@ -8,7 +8,7 @@ Reuse the FP-03 Textual shell and keep the existing project task screen and
 legacy entry points. The first slice makes the five remaining main-menu
 sections useful without transferring lifecycle ownership to the UI.
 
-## Screen map
+## Initial screen map (superseded by Projects-first below)
 
 | Screen | Summary and details | Source and limits |
 | --- | --- | --- |
@@ -87,3 +87,24 @@ The full keyboard walkthrough is not complete: direct task-to-run links,
 richer decision/reviewer evidence, live run timing and usage, service-owned
 detach, and coordinator actions remain follow-up work. CI with Bubblewrap
 is still required before merging the first slice.
+
+## Projects-first navigation, approved 2026-12-17
+
+The side-by-side global Tasks, Agents, Runs and Integrations views duplicated
+the project task list. Start at Projects. Within the selected project, keep
+the task queue, current/default profile controls and execution actions; use
+the selected task to open its recorded attempts. Read-only integration
+information belongs with that project, not in a second global table.
+
+Keep the home surface deliberately small: show only items that need attention
+(e.g. current pending decisions or recorded active/failed runs). A recorded
+running phase is not live-process evidence. No items should mean no attention
+panel, and unavailable evidence must not be presented as a verified empty
+state. This is a read-only surface, not a way to accept or launch by navigation.
+
+Back must preserve the project and task selection. Keep the existing direct
+project entry points, edit and workflow/profile actions, active-run guard,
+and stop/wait-on-quit behavior. Use the complete local project scope, not a bare
+task ID, and continue to reject ambiguous or unsafe attempt evidence. Pause,
+coordinator launch, full decision workflow and service-owned detach are not
+part of this redesign.

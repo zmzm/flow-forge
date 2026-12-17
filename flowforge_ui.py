@@ -36,15 +36,10 @@ from flowforge_config import RuntimeContext
 from flowforge_execution import Execution, preflight
 from flowforge_models import StepConfig
 from flowforge_navigation import ProjectScope, project_scope
-from flowforge_navigation_ui import (
-    MENU_SECTIONS,
-    MainMenuScreen,
-    NavigationHelp,
-    ProjectsScreen,
-    SectionScreen,
-)
+from flowforge_navigation_ui import NavigationHelp, ProjectsScreen, SectionScreen
 from flowforge_runner_config import resolve_step
 from flowforge_runners import RunnerReport, get_runner
+from flowforge_sections import load_attention, load_project_section
 
 FILTERS = ["all", "todo", "running", "failed", "done"]
 EVENT_TEXT_LIMIT = 2_000
@@ -678,6 +673,8 @@ class ProjectTasksScreen(Screen):
         ("e", "edit_selected", "Edit"),
         ("g", "edit_steps_config", "Config"),
         ("w", "project_profile", "Project profile"),
+        ("h", "task_runs", "Task runs"),
+        ("i", "project_integrations", "Project settings"),
         ("p", "task_profile", "Task profile"),
         ("c", "clear_events", "Clear Feed"),
     ]
@@ -837,6 +834,16 @@ class ProjectTasksScreen(Screen):
         return (
             "Run active; stop it and wait before changing projects" if self.runner_active else None
         )
+
+    def action_task_runs(self) -> None:
+        task = self._selected_task()
+        if not task:
+            self._set_status("No task selected")
+            return
+        cast("TasksUI", self.app).open_project_section(self, "Runs", task["id"])
+
+    def action_project_integrations(self) -> None:
+        cast("TasksUI", self.app).open_project_section(self, "Integrations")
 
     def action_back(self) -> None:
         cast("TasksUI", self.app).navigate_back()
@@ -1203,8 +1210,9 @@ class ProjectTasksScreen(Screen):
             )
 
         profile_keys = "" if self.context.legacy else " | w project profile, p task profile"
+        section_keys = "" if self.context.legacy else "h Runs · i Settings | "
         self.query_one("#toolbar", Static).update(
-            f"[b]{escape(self.context.project_id)}[/b] | filter: [cyan]{status_filter}[/cyan] "
+            f"{section_keys}[b]{escape(self.context.project_id)}[/b] | filter: [cyan]{status_filter}[/cyan] "
             f"| total: {len(self.tasks)} | shown: {len(self.visible_tasks)} | keys: e edit task, g config, r run, s stop{profile_keys}"
         )
 
@@ -1345,15 +1353,14 @@ class TasksUI(App[None]):
         self._screen_serial = 0
         self.initial_context = context
         self.task_screens: dict[ProjectScope, ProjectTasksScreen] = {}
-        self.main_menu = MainMenuScreen(self.open_section)
-        self.sections: dict[str, SectionScreen] = {}
-        self.projects_screen = ProjectsScreen(self.open_project)
+        self.sections: dict[tuple[ProjectScope | None, str, str | None], SectionScreen] = {}
+        self.projects_screen = ProjectsScreen(self.open_project, self.open_attention)
 
     def on_mount(self) -> None:
-        self.install_screen(self.main_menu, "main-menu")
         self.install_screen(self.projects_screen, "projects")
-        self.push_screen(self.main_menu)
-        if self.initial_context is not None:
+        if self.initial_context is None:
+            self.open_projects()
+        else:
             self.open_project(self.initial_context)
 
     def _navigation_blocked(self) -> bool:
@@ -1364,20 +1371,65 @@ class TasksUI(App[None]):
                 return True
         return False
 
-    def open_section(self, section: str) -> None:
-        if self._navigation_blocked() or self.screen is not self.main_menu:
+    def _show_section(
+        self, key: tuple[ProjectScope | None, str, str | None], section: SectionScreen
+    ) -> None:
+        screen = self.sections.get(key)
+        if screen is None:
+            if len(self.sections) >= 12:
+                discard = next(
+                    (
+                        (key, cached)
+                        for key, cached in self.sections.items()
+                        if not cached.read_pending
+                    ),
+                    None,
+                )
+                if discard is None:
+                    if isinstance(self.screen, ProjectTasksScreen):
+                        self.screen._set_status("Local reads still pending; try again shortly")
+                    return
+                old_key, old = discard
+                del self.sections[old_key]
+                self.uninstall_screen(old)
+                if old.is_mounted:
+                    old.remove()
+            self.sections[key] = screen = section
+            self._screen_serial += 1
+            self.install_screen(screen, f"section-{self._screen_serial}")
+        mounted = screen.is_mounted
+        self.push_screen(screen)
+        if mounted:
+            screen.action_refresh()
+
+    def open_attention(self) -> None:
+        if self.screen is self.projects_screen and not self._navigation_blocked():
+            self._show_section(
+                (None, "Attention", None), SectionScreen("Attention", load_attention)
+            )
+
+    def open_project_section(
+        self, screen: ProjectTasksScreen, section: str, task_id: str | None = None
+    ) -> None:
+        if self.screen is not screen or self._navigation_blocked():
             return
-        if section == "Projects":
-            self.open_projects()
-        elif section in MENU_SECTIONS:
-            if section not in self.sections:
-                self.sections[section] = SectionScreen(section)
-                self.install_screen(self.sections[section], f"section-{section}")
-            screen = self.sections[section]
-            mounted = screen.is_mounted
-            self.push_screen(screen)
-            if mounted:
-                screen.action_refresh()
+        context = screen.context
+        if context.legacy:
+            screen._set_status("Open a registered project to use this view")
+            return
+        if screen.read_error and section == "Runs":
+            screen._set_status("Task queue unavailable")
+            return
+        title = "Task runs" if section == "Runs" else "Settings and integrations"
+        scope = project_scope(context)
+        self._show_section(
+            (scope, section, task_id),
+            SectionScreen(
+                title,
+                lambda: load_project_section(section, context, task_id),
+                location=f"{context.project_id} / ",
+            ),
+        )
 
     def open_projects(self) -> None:
         if self._navigation_blocked() or isinstance(self.screen, ModalScreen):
@@ -1426,13 +1478,14 @@ class TasksUI(App[None]):
         if isinstance(self.screen, ProjectTasksScreen):
             self.projects_screen.select_project(self.screen.context.config_file)
             self.pop_screen()
-            if self.screen is self.main_menu:
-                self.open_projects()
-            else:
-                self.sub_title = "Projects"
-        elif self.screen is self.projects_screen or isinstance(self.screen, SectionScreen):
+            was_projects = self.screen is self.projects_screen
+            self.open_projects()
+            if was_projects:
+                self.projects_screen.refresh_attention()
+        elif isinstance(self.screen, SectionScreen):
             self.pop_screen()
-            self.sub_title = "Main menu"
+        elif self.screen is self.projects_screen:
+            self.projects_screen.cancel_open()
 
     async def action_back(self) -> None:
         self.navigate_back()
