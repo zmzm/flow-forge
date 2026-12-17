@@ -152,6 +152,11 @@ def parser():
             cmd.add_argument("runner", choices=("opencode", "codex"))
         selection(cmd)
         output_option(cmd)
+    coordinator = sub.add_parser("coordinator", help="Preview task selection without dispatch")
+    coordinator_actions = coordinator.add_subparsers(dest="action", required=True)
+    coordinator_preview = coordinator_actions.add_parser("preview")
+    coordinator_preview.add_argument("--project", action="append", required=True)
+    output_option(coordinator_preview)
     pool = sub.add_parser("pool", help="Inspect or migrate the shared task pool")
     pools = pool.add_subparsers(dest="pool_action", required=True)
     pool_list = pools.add_parser("list", help="Read-only projection across registered projects")
@@ -343,6 +348,32 @@ def dispatch(args, allow_legacy=False):
 
     if args.command == "pool":
         return _dispatch_pool(args)
+
+    if args.command == "coordinator":
+        from flowforge_coordinator import recommend
+        from flowforge_pool import filter_pool
+
+        projects = tuple(args.project)
+        result = _read_pool(projects, selected_only=True)
+        candidate, reason = recommend(result, projects)
+        return (
+            {
+                "coordinator_schema_version": 1,
+                "dispatch": False,
+                "candidate": candidate.task.to_json() if candidate else None,
+                "candidate_project": candidate.project if candidate else None,
+                "reason": reason,
+                "projects": [
+                    {
+                        "registration": name,
+                        **_pool_result_json(filter_pool(result, project=name, state=None)),
+                    }
+                    for name in projects
+                ],
+            },
+            0,
+            None,
+        )
 
     if args.command == "runner":
         from flowforge_runners import get_runner
@@ -589,31 +620,11 @@ def _dispatch_pool(args: argparse.Namespace) -> tuple[dict, int, object]:
 def _dispatch_pool_action(args: argparse.Namespace) -> tuple[dict, int, object]:
     import flowforge_pool_identity as identity
     import flowforge_pool_migration as migration
-    import flowforge_storage as storage
-    from flowforge_pool import (
-        PoolProjectError,
-        PoolProjectSnapshot,
-        PoolSnapshot,
-        ProductionAcceptanceSource,
-        filter_pool,
-        project_pool,
-    )
+    from flowforge_pool import filter_pool
     from flowforge_pool_models import IdentityBinding
 
     if args.pool_action == "list":
-        views = identity.read_registration_views()
-        if args.project is not None and args.project not in {view.registration for view in views}:
-            raise ValueError(f"Unknown project: {args.project}")
-        snapshots = tuple(
-            _pool_project_snapshot(
-                view,
-                PoolProjectError,
-                PoolProjectSnapshot,
-                storage.read_tasks_jsonl,
-            )
-            for view in views
-        )
-        result = project_pool(PoolSnapshot(projects=snapshots), ProductionAcceptanceSource())
+        result = _read_pool((args.project,) if args.project is not None else ())
         filtered = filter_pool(result, project=args.project, state=args.state)
         return _pool_result_json(filtered), 0, None
 
@@ -656,7 +667,37 @@ def _dispatch_pool_action(args: argparse.Namespace) -> tuple[dict, int, object]:
     raise ValueError(f"Unknown pool action: {args.pool_action}")
 
 
-def _pool_project_snapshot(view, error_type, snapshot_type, read_tasks):
+def _read_pool(projects: tuple[str, ...], *, selected_only: bool = False):
+    from flowforge_pool import (
+        PoolProjectError,
+        PoolProjectSnapshot,
+        PoolSnapshot,
+        ProductionAcceptanceSource,
+        project_pool,
+    )
+    from flowforge_pool_identity import read_registration_views
+    from flowforge_storage import read_tasks_jsonl
+
+    views = read_registration_views()
+    known = {view.registration for view in views}
+    for project in projects:
+        if project not in known:
+            raise ValueError(f"Unknown project: {project}")
+    snapshots = tuple(
+        _pool_project_snapshot(
+            view,
+            PoolProjectError,
+            PoolProjectSnapshot,
+            read_tasks_jsonl,
+            validate_rows=selected_only,
+        )
+        for view in views
+        if not selected_only or view.registration in projects
+    )
+    return project_pool(PoolSnapshot(projects=snapshots), ProductionAcceptanceSource())
+
+
+def _pool_project_snapshot(view, error_type, snapshot_type, read_tasks, *, validate_rows=False):
     if view.error_reason is not None:
         return snapshot_type(
             view.registration,
@@ -666,7 +707,30 @@ def _pool_project_snapshot(view, error_type, snapshot_type, read_tasks):
     if view.binding is None:
         return snapshot_type(view.registration)
     try:
-        rows = tuple(read_tasks(view.context.tasks_file))
+        raw_rows = read_tasks(view.context.tasks_file)
+        if validate_rows:
+            from flowforge_storage import validate_queue
+
+            # Validate before projection, which indexes rows by TaskRef.
+            validate_queue(raw_rows)
+            if any(
+                "platform_task_ref" not in row or "platform_schema_version" not in row
+                for row in raw_rows
+            ):
+                # Pool listings can omit ordinary rows; preview must not treat a mixed
+                # queue (which may have ordinary jobs running) as a complete picture.
+                return snapshot_type(
+                    view.registration,
+                    binding=view.binding,
+                    read_errors=(
+                        error_type(
+                            view.registration,
+                            "partial_platform_queue",
+                            "queue contains rows that are not enrolled in the platform pool",
+                        ),
+                    ),
+                )
+        rows = tuple(raw_rows)
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
         return snapshot_type(
             view.registration,
