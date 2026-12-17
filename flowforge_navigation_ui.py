@@ -10,7 +10,7 @@ from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Center, Vertical, VerticalScroll
+from textual.containers import Center, Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.timer import Timer
 from textual.widgets import DataTable, Footer, Header, Input, Static
@@ -241,29 +241,76 @@ class ProjectFilter(Input):
         self.screen.query_one("#projects_table", DataTable).focus()
 
 
+# Fixed-grid terminals cannot select a larger point size for one label.
+# Six pixel rows packed into half blocks give the hero a genuine size hierarchy.
+_PROJECTS_GLYPHS = (
+    ("1110", "1001", "1001", "1110", "1000", "1000"),  # P
+    ("000", "000", "101", "110", "100", "100"),  # r
+    ("000", "000", "111", "101", "101", "111"),  # o
+    ("001", "000", "001", "001", "001", "110"),  # j
+    ("0000", "0000", "0110", "1111", "1000", "0111"),  # e
+    ("000", "000", "111", "100", "100", "111"),  # c
+    ("010", "010", "111", "010", "010", "011"),  # t
+    ("0000", "0000", "0111", "0110", "0011", "1110"),  # s
+)
+_HALF_BLOCKS = {"00": " ", "10": "▀", "01": "▄", "11": "█"}
+_PROJECTS_HERO = "\n".join(
+    " ".join(
+        "".join(
+            _HALF_BLOCKS[top + bottom] for top, bottom in zip(glyph[i], glyph[i + 1], strict=True)
+        )
+        for glyph in _PROJECTS_GLYPHS
+    ).rstrip()
+    for i in range(0, 6, 2)
+)
+_PROJECT_COLUMN_WIDTH = 28
+_TASK_COUNT_WIDTH = 7
+_QUEUE_COLUMN_WIDTH = 17
+
+
 class ProjectsScreen(Screen):
     DEFAULT_CSS = """
-    ProjectsScreen { background: $background; color: $text; }
-    #projects_bar { background: $panel; color: $text; height: 1; padding: 0 2; }
+    ProjectsScreen { background: $surface; color: $text; }
+    #projects_bar {
+        background: $panel; color: $text; height: 2; padding: 0 2;
+        border-bottom: solid $plum-divider;
+    }
+    #projects_breadcrumb { width: 1fr; }
     #project_center { height: 1fr; min-height: 0; padding: 0 1; align: center middle; }
     #project_switcher { width: 100%; max-width: 58; height: auto; max-height: 100%; }
-    #projects_heading { height: 3; margin-top: 1; color: $plum-muted; }
+    #projects_eyebrow { height: 1; color: $accent; text-style: bold; }
+    #projects_heading { height: 3; color: $text; }
+    #projects_intro { height: 1; color: $plum-muted; margin: 0 0 1 0; }
     #projects_filter { height: 3; margin: 0 0 1 0; color: $text;
         background: $background; border: round $plum-divider; }
     #projects_filter:focus { border: round $accent; }
-    #projects_table { height: auto; min-height: 3; max-height: 8; background: $surface; }
+    #projects_filter > .input--placeholder { color: $plum-muted; }
+    #projects_table { height: auto; min-height: 3; max-height: 5; background: $surface; }
     #projects_table > .datatable--header { background: $surface; color: $plum-muted; }
     #projects_table > .datatable--cursor { background: $plum-selection; color: $text; text-style: bold; }
     #projects_table:focus > .datatable--cursor { background: $plum-selection; color: $text; }
-    #project_details_panel { height: 1; margin: 1 0 0 0; }
+    #projects_rule { height: 1; border-top: solid $plum-divider; }
+    #project_details_panel { height: 1; }
     #project_details { height: auto; color: $plum-muted; }
-    #projects_attention { height: auto; max-height: 2; padding: 0 1;
+    #projects_attention { height: auto; max-height: 2; padding: 0 1; margin: 1 0 0 0;
         background: $panel; color: $warning; }
     #projects_status { height: auto; min-height: 1; max-height: 2; color: $plum-muted; }
-    #projects_keys { height: 1; padding: 0 2; background: $panel; color: $plum-muted; }
-    ProjectsScreen.-small #projects_heading { height: 1; margin-top: 0; }
+    #projects_keys {
+        height: 2; padding: 0 2; border-top: solid $plum-divider;
+        background: $surface; color: $plum-muted; text-wrap: nowrap;
+    }
+    ProjectsScreen.-spaced #projects_eyebrow { margin-bottom: 1; }
+    ProjectsScreen.-spaced #projects_intro { margin: 1 0 1 0; }
+    ProjectsScreen.-spaced #projects_table { max-height: 10; }
+    ProjectsScreen.-spaced #projects_rule { display: none; }
+    ProjectsScreen.-spaced #projects_attention { padding: 1; max-height: 4; }
+    ProjectsScreen.-small #projects_eyebrow,
+    ProjectsScreen.-small #projects_intro { display: none; }
+    ProjectsScreen.-small #projects_heading { height: 1; }
+    ProjectsScreen.-small #projects_filter { margin-bottom: 0; }
     ProjectsScreen.-small #projects_table { max-height: 5; }
-    ProjectsScreen.-small #project_details_panel { margin-top: 0; }
+    ProjectsScreen.-small #projects_attention { margin-top: 0; }
+    ProjectsScreen.-small #projects_keys { padding: 0 1; }
     """
     BINDINGS = [
         ("slash", "filter", "Filter"),
@@ -291,36 +338,61 @@ class ProjectsScreen(Screen):
         self._preferred_config: Path | None = None
         self._refresh_on_resume = False
         self._opening = False
+        self._spaced_rows = False
 
     def compose(self) -> ComposeResult:
-        yield Static("[b]FlowForge[/b] / Projects", id="projects_bar")
+        with Horizontal(id="projects_bar"):
+            yield Static(
+                f"[{COLOR_FOCUS}]■[/] [b]FlowForge[/b] / Projects", id="projects_breadcrumb"
+            )
         with Center(id="project_center"), Vertical(id="project_switcher"):
-            yield Static("", id="projects_heading")
+            yield Static("PROJECT SWITCHER", id="projects_eyebrow")
+            yield Static(Text(_PROJECTS_HERO), id="projects_heading")
+            yield Static("Find a project and open its task queue.", id="projects_intro")
             yield ProjectFilter(placeholder="/  Type to filter projects…", id="projects_filter")
-            yield DataTable(id="projects_table", cursor_type="row")
+            yield DataTable(
+                id="projects_table", cursor_type="row", cursor_foreground_priority="renderable"
+            )
+            yield Static("", id="projects_rule")
             with VerticalScroll(id="project_details_panel"):
                 yield Static("Loading projects…", id="project_details")
             yield Static("Loading projects…", id="projects_status")
             yield Static("", id="projects_attention")
-        yield Static("↑↓ Select  / Filter  Enter Open  d Info  ? Help  q Quit", id="projects_keys")
+        yield Static("", id="projects_keys")
 
     def on_mount(self) -> None:
         table = self.query_one(DataTable)
-        table.add_column("PROJECT", key="project", width=27)
-        table.add_column("TASKS", width=7)
-        table.add_column("QUEUE", width=15)
+        table.add_column("PROJECT", key="project", width=_PROJECT_COLUMN_WIDTH)
+        table.add_column("TASKS", width=_TASK_COUNT_WIDTH)
+        table.add_column("QUEUE", width=_QUEUE_COLUMN_WIDTH)
         table.focus()
         self.query_one("#projects_attention", Static).display = False
         self.action_refresh()
 
-    def on_resize(self, event: events.Resize) -> None:
-        small = event.size.height <= 18
-        self.set_class(small, "-small")
-        self.query_one("#projects_heading", Static).update(
-            "[b]Projects[/b]"
-            if small
-            else "PROJECT SWITCHER\n[b]Projects[/b]\nFind a project and open its task queue."
+    def _render_keys(self) -> None:
+        small = self.has_class("-small")
+        actions = [("↑↓", "Select"), ("/", "Filter"), ("Enter", "Open"), ("d", "Info")]
+        if not small and (self.attention.items or self.attention.incomplete):
+            actions.append(("a", "Attention"))
+        actions.extend((("?", "Help"), ("q", "Quit")))
+        keys = Text("  " if not small else " ").join(
+            Text().append(key, style=f"bold {COLOR_FOCUS}").append(" " + label)
+            for key, label in actions
         )
+        self.query_one("#projects_keys", Static).update(keys)
+
+    def on_resize(self, event: events.Resize) -> None:
+        small = event.size.height < 24 or event.size.width < 58
+        spaced = event.size.height >= 28 and not small
+        self.set_class(small, "-small")
+        self.set_class(spaced, "-spaced")
+        self.query_one("#projects_heading", Static).update(
+            Text("Projects", style="bold") if small else Text(_PROJECTS_HERO)
+        )
+        self._render_keys()
+        if spaced != self._spaced_rows:
+            self._spaced_rows = spaced
+            self._render_listing()
 
     def set_loading(self, loading: bool) -> None:
         # We render local status ourselves. Textual's Screen loading overlay steals
@@ -382,23 +454,32 @@ class ProjectsScreen(Screen):
         if widget is None:
             return
         widget.display = bool(summary.items) or summary.incomplete
+        self._render_keys()
         decisions = sum(item.status == "Decision pending" for item in summary.items)
         active = sum(item.status == "active" for item in summary.items)
         failed = len(summary.items) - decisions - active
         if summary.incomplete and not summary.items:
             widget.update("a Attention: could not check · u retry")
             return
-        title = "Attention (partial)" if summary.incomplete else "Attention"
+        title = "Attention (partial)" if summary.incomplete else "ATTENTION"
         parts = [
             Text(text, style=style)
             for count, text, style in (
-                (decisions, f"{decisions} pending", COLOR_WARNING),
+                (
+                    decisions,
+                    f"{decisions} decision{'s' if decisions != 1 else ''} pending",
+                    COLOR_WARNING,
+                ),
                 (active, f"{active} active records", COLOR_INFO),
-                (failed, f"{failed} failed attempts", COLOR_ERROR),
+                (failed, f"{failed} failed attempt{'s' if failed != 1 else ''}", COLOR_ERROR),
             )
             if count
         ]
-        widget.update(Text(f"a {title}: ").append_text(Text(" · ").join(parts)))
+        widget.update(
+            Text("a ", style=f"bold {COLOR_FOCUS}")
+            .append(f"{title}  ", style="bold")
+            .append_text(Text("  ·  ").join(parts))
+        )
 
     def _read_listing(self, generation: int) -> None:
         listing = load_project_overview()
@@ -429,12 +510,17 @@ class ProjectsScreen(Screen):
             return Text("! Not synced", style=COLOR_WARNING)
         return Text("x Unavailable", style=COLOR_ERROR)
 
-    @staticmethod
-    def _project_label(project: str, selected: bool) -> Text:
+    def _project_cell(self, value: Text, width: int) -> Text:
+        if self._spaced_rows:
+            divider = self.app.current_theme.variables["plum-divider"]
+            value.append("\n").append("─" * width, style=divider)
+        return value
+
+    def _project_label(self, project: str, selected: bool) -> Text:
         label = Text(("› " if selected else "  ") + project, no_wrap=True, overflow="ellipsis")
         if selected:
             label.stylize(COLOR_FOCUS, 0, 1)
-        return label
+        return self._project_cell(label, _PROJECT_COLUMN_WIDTH)
 
     def _render_listing(self, *, disappeared: bool = False, keep_scroll: bool = True) -> None:
         table = self.query_one(DataTable)
@@ -453,9 +539,13 @@ class ProjectsScreen(Screen):
         for i, row in enumerate(visible):
             table.add_row(
                 self._project_label(row.project_id, i == index),
-                str(row.task_count) if row.task_count is not None else "unknown",
-                self._queue_label(row),
+                self._project_cell(
+                    Text(str(row.task_count) if row.task_count is not None else "unknown"),
+                    _TASK_COUNT_WIDTH,
+                ),
+                self._project_cell(self._queue_label(row), _QUEUE_COLUMN_WIDTH),
                 key=row.project_id,
+                height=2 if self._spaced_rows else 1,
             )
         table.move_cursor(row=index)
         if keep_scroll and match is not None:
@@ -466,7 +556,7 @@ class ProjectsScreen(Screen):
             if not self.listing.projects
             else "No projects match this filter. Press / to change it."
             if not visible
-            else "Queue access only; no runtime check.  u Refresh"
+            else ""
         )
         if disappeared:
             status = "Selected project disappeared. " + status
@@ -506,10 +596,11 @@ class ProjectsScreen(Screen):
                 )
             text = row.error or "Queue readable. Runtime/integration health has not been checked."
             self._detail_text += text
-            text = f"d Details · {text}"
+            text = f"d Details · {row.error}" if row.error else ""
         else:
             text = ""
         self.query_one("#project_details", Static).update(Text(text))
+        self.query_one("#project_details_panel", VerticalScroll).display = bool(text)
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         index = event.cursor_row

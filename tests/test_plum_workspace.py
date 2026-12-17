@@ -53,7 +53,12 @@ class PlumWorkspaceTests(ProjectCase, unittest.IsolatedAsyncioTestCase):
                     app.theme,
                     ui.theme_for_terminal(app.console.color_system, no_color=app.no_color).name,
                 )
-                self.assertEqual(table.region.y, details.region.y + 4)
+                filter_hint = tasks.query_one("#task_filter_hint")
+                self.assertGreaterEqual(table.region.y, filter_hint.region.bottom + 1)
+                self.assertEqual(details.region.y, tasks.query_one("#table_panel").region.y)
+                normal_row = str(table.get_cell_at(ui.Coordinate(1, 0)))
+                self.assertIn("─", normal_row)
+                self.assertIn("× FAILED", normal_row)
                 self.assertLess(table.region.width, details.region.width)
                 self.assertIs(app.focused, table)
                 await pilot.press("down")
@@ -62,6 +67,21 @@ class PlumWorkspaceTests(ProjectCase, unittest.IsolatedAsyncioTestCase):
                 self.assertIn("LATEST RECORDED ATTEMPT", content)
                 self.assertIn("Not recorded", content)
                 self.assertIn("No verified result", content)
+                headers = [
+                    "TASK DETAIL",
+                    "Overview",
+                    "WORKFLOW",
+                    "LATEST RECORDED ATTEMPT",
+                    "RESULT",
+                ]
+                offsets = [content.index(header) for header in headers]
+                self.assertEqual(offsets, sorted(offsets))
+                for start, end in zip(offsets[1:-1], offsets[2:], strict=True):
+                    self.assertIn("─", content[start:end])
+                await pilot.resize_terminal(60, 18)
+                self.assertNotIn("─", str(table.get_cell_at(ui.Coordinate(0, 0))))
+                await pilot.resize_terminal(110, 31)
+                self.assertEqual(table.cursor_row, 1)
                 await pilot.press("tab")
                 self.assertIs(app.focused, details)
                 await pilot.press("l")

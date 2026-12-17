@@ -623,6 +623,57 @@ class TaskSearchScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class WorkspaceDetails(Static):
+    """Style the existing overview without changing the evidence it reports."""
+
+    def __init__(self) -> None:
+        super().__init__("Select a task", id="details")
+        self._sections: tuple[str, ...] = ()
+        self._layout_key: tuple[int, bool] | None = None
+
+    def show_message(self, message: str) -> None:
+        self._sections = ()
+        self._layout_key = None
+        self.update(message)
+
+    def set_sections(self, *sections: str) -> None:
+        self._sections = sections
+        self._layout_key = None
+        self._compose_overview()
+
+    def on_resize(self) -> None:
+        self._compose_overview()
+
+    def _compose_overview(self) -> None:
+        if not self._sections:
+            return
+        panel = self.parent
+        if not isinstance(panel, VerticalScroll):
+            return
+        width = max(panel.scrollable_content_region.width - 1, 1)
+        roomy = self.screen.has_class("roomy-workspace")
+        key = (width, roomy)
+        if self._layout_key == key:
+            return
+        self._layout_key = key
+        theme = self.app.current_theme
+        divider = theme.variables["plum-divider"]
+        muted = theme.variables["plum-muted"]
+        rule = f"[{divider}]{'─' * width}[/]"
+        tab_rule = (
+            f"[{theme.primary}]{'━' * min(10, width)}[/][{divider}]{'─' * max(width - 10, 0)}[/]"
+        )
+        tabs = f"[b {theme.primary}]Overview[/]    [{muted}]h History   l Logs[/]"
+        spacer = "\n\n" if roomy else "\n"
+        heading, *sections = self._sections
+        content = heading.rstrip() + spacer + tabs + "\n" + tab_rule
+        for index, section in enumerate(sections):
+            content += spacer + section.rstrip()
+            if index != len(sections) - 1:
+                content += "\n" + rule
+        self.update(content)
+
+
 class ProjectTasksScreen(Screen):
     DEFAULT_CSS = """
     ProjectTasksScreen {
@@ -634,7 +685,10 @@ class ProjectTasksScreen(Screen):
         height: 2; padding: 0 1; background: $panel;
         border-bottom: solid $plum-divider;
     }
-    #toolbar { height: 1; margin: 0 1; color: $plum-muted; background: $surface; }
+    #toolbar {
+        height: 2; margin: 0 1; color: $plum-muted; background: $surface;
+        border-top: solid $plum-divider;
+    }
     #main { height: 1fr; margin: 0 1; min-height: 7; }
     #table_panel {
         width: 1fr; min-width: 24;
@@ -642,8 +696,24 @@ class ProjectTasksScreen(Screen):
         background: $background;
     }
     #table_panel:focus-within { border: round $primary; }
-    #task_count { height: 2; margin: 0 0 1 0; color: $plum-muted; }
-    #tasks_table { height: 1fr; background: $background; }
+    #task_count { height: 1; color: $plum-muted; }
+    #task_filter_hint { height: 1; color: $accent; }
+    ProjectTasksScreen.roomy-workspace #main { margin: 1 2; }
+    ProjectTasksScreen.roomy-workspace #table_panel { padding: 1 1; }
+    ProjectTasksScreen.roomy-workspace #details_panel { padding: 1 2; }
+    ProjectTasksScreen.tight-desktop #main { margin: 1 2 0 2; }
+    ProjectTasksScreen.tight-desktop #table_panel { padding: 1 1 0 1; }
+    ProjectTasksScreen.tight-desktop #details_panel { padding: 1 2 0 2; }
+    ProjectTasksScreen.roomy-workspace #task_filter_hint {
+        height: 3; margin: 1 0; padding: 0 1; background: $surface;
+        border: round $plum-divider;
+    }
+    #tasks_table { height: 1fr; background: $background; overflow-x: hidden; }
+    #tasks_table, #details_panel {
+        scrollbar-background: $background;
+        scrollbar-color: $plum-divider;
+        scrollbar-size-vertical: 1;
+    }
     #tasks_table > .datatable--cursor { background: $plum-selection; text-style: bold; }
     #tasks_table:focus > .datatable--cursor {
         background: $plum-selection; color: $foreground; text-style: bold;
@@ -653,10 +723,6 @@ class ProjectTasksScreen(Screen):
         padding: 0 1; background: $background;
     }
     #details_panel:focus { border: round $primary; }
-    #details_title {
-        color: $plum-muted;
-        border-bottom: solid $plum-divider; height: 2;
-    }
     #details { height: auto; }
     #events_panel {
         height: 1; margin: 0 1; opacity: 0%; background: $background;
@@ -671,12 +737,10 @@ class ProjectTasksScreen(Screen):
     #status { height: 1; margin: 0 1; color: $plum-muted; }
     ProjectTasksScreen.compact #main { layout: vertical; }
     ProjectTasksScreen.compact #table_panel { width: 1fr; height: 1fr; min-height: 4; margin: 0; }
-    ProjectTasksScreen.compact #task_count { margin: 0; }
+    ProjectTasksScreen.compact #toolbar { height: 1; border: none; }
     ProjectTasksScreen.compact #details_panel { width: 1fr; height: 4; }
-    ProjectTasksScreen.compact #details_title { display: none; }
     ProjectTasksScreen.compact.full-overview #table_panel { display: none; }
     ProjectTasksScreen.compact.full-overview #details_panel { height: 1fr; }
-    ProjectTasksScreen.compact.full-overview #details_title { display: block; }
     ProjectTasksScreen.compact.show-logs #events_panel { height: 5; min-height: 4; }
     ProjectTasksScreen.compact.show-logs #events_header { display: none; }
     """
@@ -731,24 +795,22 @@ class ProjectTasksScreen(Screen):
             f"[{COLOR_FOCUS}]■[/] [b]FlowForge[/b] / Projects / {escape(self.context.project_id)}",
             id="project_path",
         )
-        yield Static("", id="toolbar")
-
         with Horizontal(id="main"):
             with Vertical(id="table_panel"):
                 yield Static("", id="task_count")
-                yield DataTable(id="tasks_table", show_header=False)
-            with VerticalScroll(id="details_panel"):
-                yield Static(
-                    f"[b {COLOR_FOCUS}]Overview[/]    [{COLOR_MUTED}]h History   l Logs[/]",
-                    id="details_title",
+                yield Static("", id="task_filter_hint")
+                yield DataTable(
+                    id="tasks_table", show_header=False, cursor_foreground_priority="renderable"
                 )
-                yield Static("Select a task", id="details")
+            with VerticalScroll(id="details_panel"):
+                yield WorkspaceDetails()
 
         with Vertical(id="events_panel"):
             yield Static("", id="events_header")
             yield RichLog(id="events_feed", highlight=True, wrap=True)
 
         yield Static("", id="status")
+        yield Static("", id="toolbar")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -763,6 +825,29 @@ class ProjectTasksScreen(Screen):
 
     def on_resize(self, event) -> None:
         self.set_class(event.size.width < 90, "compact")
+        roomy = event.size.width >= 90 and event.size.height >= 29
+        changed = roomy != self.has_class("roomy-workspace")
+        self.set_class(roomy, "roomy-workspace")
+        self.set_class(roomy and event.size.height <= 32, "tight-desktop")
+        self._render_workspace_keys()
+        if changed:
+            self._render_task_cells()
+            self.query_one(WorkspaceDetails)._compose_overview()
+
+    def _render_task_cells(self) -> None:
+        table = self.query_one("#tasks_table", DataTable)
+        if not table.columns:
+            return
+        scroll = table.scroll_y
+        table.clear()
+        for index, task in enumerate(self.visible_tasks):
+            table.add_row(
+                self._task_cell(task, selected=index == self.selected_index),
+                height=4 if self.has_class("roomy-workspace") else 2,
+            )
+        if self.selected_index is not None:
+            table.move_cursor(row=self.selected_index)
+            table.scroll_to(y=scroll, animate=False)
 
     def _focus_workspace(self) -> None:
         if self.has_class("full-overview"):
@@ -1253,7 +1338,9 @@ class ProjectTasksScreen(Screen):
                 fmt_agents(task, self.context)
             except (OSError, ValueError, RuntimeError) as exc:
                 self.configuration_error = f"Configuration error: {exc}"
-            table.add_row(self._task_cell(task), height=2)
+            table.add_row(
+                self._task_cell(task), height=4 if self.has_class("roomy-workspace") else 2
+            )
 
         if self.visible_tasks:
             idx = next(
@@ -1268,18 +1355,31 @@ class ProjectTasksScreen(Screen):
             self._select_row(idx)
         else:
             self.selected_index = None
-            self.query_one("#details", Static).update(
+            self.query_one(WorkspaceDetails).show_message(
                 escape(self.read_error or "No tasks in current filter")
             )
 
         label = f"/ {_workspace_label(self.task_query)}" if query else "/ Filter tasks"
         self.query_one("#task_count", Static).update(
-            f"[b]TASKS[/b]  {len(self.visible_tasks)}/{len(self.tasks)} · f {status_filter}\n"
-            f"[{COLOR_FOCUS}]{escape(label)}[/]"
+            f"[b]TASKS[/b]  {len(self.visible_tasks)} / {len(self.tasks)} · f {status_filter}"
         )
-        keys = "Enter Overview · l Logs · f Status"
-        if not self.context.legacy:
-            keys = "h Runs · i Settings · " + keys
+        self.query_one("#task_filter_hint", Static).update(f"[{COLOR_FOCUS}]{escape(label)}[/]")
+        self._render_workspace_keys()
+
+    def _render_workspace_keys(self) -> None:
+        theme = self.app.current_theme
+        key = f"[bold {theme.primary}]"
+        if self.has_class("compact"):
+            keys = f"{key}↑↓[/] Select  {key}Enter[/] Open  {key}Esc[/] Back"
+            if not self.context.legacy:
+                keys += f"  {key}h[/] History"
+        else:
+            keys = (
+                f"{key}Tab[/] Switch pane  {key}↑↓[/] Select  {key}Enter[/] Open  "
+                f"{key}Esc[/] Back  {key}?[/] Help"
+            )
+            if not self.context.legacy:
+                keys += f"  {key}h[/] History  {key}i[/] Settings"
         self.query_one("#toolbar", Static).update(keys)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
@@ -1291,12 +1391,20 @@ class ProjectTasksScreen(Screen):
             self.add_class("full-overview")
             self.query_one("#details_panel", VerticalScroll).focus()
 
-    @staticmethod
-    def _task_cell(task: dict[str, Any], *, selected: bool = False) -> Text:
+    def _task_cell(self, task: dict[str, Any], *, selected: bool = False) -> Text:
         task_id = _workspace_label(task.get("id", "-"))
         status = _workspace_label(task.get("status", "unknown"))
         title = _workspace_label(task.get("title") or task_id)
         cell = Text(overflow="ellipsis", no_wrap=True)
+        if self.has_class("roomy-workspace"):
+            glyph = {"done": "+", "failed": "×", "running": "!", "blocked": "!"}.get(status, "·")
+            theme = self.app.current_theme
+            cell.append(("▎ " if selected else "  ") + task_id, style=f"bold {theme.primary}")
+            cell.append("\n" + ("› " if selected else "  ") + title)
+            cell.append(f"\n  {glyph} {status.upper()}", style=f"bold {status_color(status)}")
+            if not selected:
+                cell.append("\n  " + "─" * 24, style=theme.variables["plum-divider"])
+            return cell
         cell.append("› " if selected else "  ", style=f"bold {COLOR_FOCUS}")
         cell.append(status.upper(), style=f"bold {status_color(status)}")
         cell.append(" · " + task_id, style=COLOR_FOCUS)
@@ -1438,20 +1546,19 @@ class ProjectTasksScreen(Screen):
             attempt = "Unavailable: invalid or mismatched native history."
         heading = escape(_workspace_label(task.get("title") or task.get("id", "Unknown task")))
         task_id = escape(_workspace_label(task.get("id", "-")))
-        text = (
+        self.query_one(WorkspaceDetails).set_sections(
             f"[bold {COLOR_FOCUS}]{task_id} / TASK DETAIL[/]\n"
-            f"[bold]{heading}[/bold]  [{st_color}]Queue: {escape(raw_status.upper())}[/]\n"
-            f"\n[bold {COLOR_MUTED}]WORKFLOW[/]\n{profile_summary}"
-            f"\n[bold {COLOR_MUTED}]LATEST RECORDED ATTEMPT[/]\n{attempt}\n"
-            f"[{COLOR_DIM}]Live state and usage not checked.[/]\n"
-            f"\n[bold {COLOR_MUTED}]RESULT[/]\n{result}\n"
-            f"\n[bold {COLOR_MUTED}]{agents_heading}[/]\n" + "\n".join(agents_lines) + "\n"
-            f"\n[{COLOR_MUTED}]Task file:[/] {escape(str(task.get('task_file', '-')))}\n"
+            f"[bold]{heading}[/bold]  [{st_color}]Queue: {escape(raw_status.upper())}[/]",
+            f"[bold {COLOR_MUTED}]WORKFLOW[/]\n{profile_summary}",
+            f"[bold {COLOR_MUTED}]LATEST RECORDED ATTEMPT[/]\n{attempt}\n"
+            f"[{COLOR_DIM}]Live state and usage not checked.[/]",
+            f"[bold {COLOR_MUTED}]RESULT[/]\n{result}",
+            f"[bold {COLOR_MUTED}]{agents_heading}[/]\n" + "\n".join(agents_lines),
+            f"[{COLOR_MUTED}]Task file:[/] {escape(str(task.get('task_file', '-')))}\n"
             f"[{COLOR_MUTED}]Session:[/] {escape(str(task.get('session_id', '-')))}\n"
-            f"[{COLOR_MUTED}]Last log reference:[/] {escape(str(task.get('last_run_log', '-')))}\n"
-            f"\n[bold {COLOR_MUTED}]OUTPUT REFERENCES[/]\n" + "\n".join(outputs_lines)
+            f"[{COLOR_MUTED}]Last log reference:[/] {escape(str(task.get('last_run_log', '-')))}",
+            f"[bold {COLOR_MUTED}]OUTPUT REFERENCES[/]\n" + "\n".join(outputs_lines),
         )
-        self.query_one("#details", Static).update(text)
 
     def _set_status(self, msg: str) -> None:
         prefix = self.read_error or self.configuration_error or self.selection_notice
