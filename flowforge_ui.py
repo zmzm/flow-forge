@@ -1374,9 +1374,10 @@ class TasksUI(App[None]):
                 self.sections[section] = SectionScreen(section)
                 self.install_screen(self.sections[section], f"section-{section}")
             screen = self.sections[section]
-            if screen.is_mounted:
-                screen.loading = True
+            mounted = screen.is_mounted
             self.push_screen(screen)
+            if mounted:
+                screen.action_refresh()
 
     def open_projects(self) -> None:
         if self._navigation_blocked() or isinstance(self.screen, ModalScreen):

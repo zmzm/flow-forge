@@ -30,6 +30,7 @@ if Input is not None:
     from textual.widgets import DataTable, RichLog, Static, TextArea
 
     import flowforge_navigation_ui as navigation_ui
+    import flowforge_sections as sections
     import flowforge_ui as ui
 
 
@@ -487,6 +488,99 @@ class ProjectNavigationUITests(ProjectCase, unittest.IsolatedAsyncioTestCase):
                 self.assertIs(app.screen, app.main_menu)
                 self.assertFalse(app.task_screens)
         self.assertEqual({p: p.read_bytes() for p in before}, before)
+
+    async def test_section_applies_first_read_while_help_covers_it(self):
+        self.two_projects()
+        begin, release = threading.Event(), threading.Event()
+        load = navigation_ui.load_section
+
+        def delayed(section):
+            begin.set()
+            release.wait(5)
+            return load(section)
+
+        async with ui.TasksUI(menu=True).run_test(size=(80, 24)) as pilot:
+            with mock.patch.object(navigation_ui, "load_section", side_effect=delayed) as loader:
+                try:
+                    await pilot.press("down", "enter", "?")
+                    section = pilot.app.sections["Tasks"]
+                    self.assertTrue(begin.is_set())
+                    self.assertIsInstance(pilot.app.screen, navigation_ui.NavigationHelp)
+                    release.set()
+                    for _ in range(100):
+                        if not section.loading:
+                            break
+                        await pilot.pause(0.02)
+                    self.assertFalse(section.loading)
+                    await pilot.press("escape")
+                    self.assertEqual(len(section.snapshot.items), 2)
+                    loader.assert_called_once_with("Tasks")
+                finally:
+                    release.set()
+
+    async def test_section_timeout_shows_error_without_duplicate_reads_then_allows_retry(self):
+        other = self.two_projects()
+        begin, release = threading.Event(), threading.Event()
+        load = navigation_ui.load_section
+
+        def delayed(section):
+            begin.set()
+            release.wait(5)
+            return load(section)
+
+        app = ui.TasksUI(menu=True)
+        async with app.run_test(size=(80, 24)) as pilot:
+            with (
+                mock.patch.object(navigation_ui, "SECTION_READ_TIMEOUT", 0.1),
+                mock.patch.object(navigation_ui, "load_section", side_effect=delayed) as loader,
+            ):
+                try:
+                    await pilot.press("down", "enter")
+                    tasks = await self.section_loaded(pilot)
+                    self.assertTrue(begin.is_set())
+                    status = tasks.query_one("#section_status", Static)
+                    self.assertIn("timed out", str(status.render()))
+                    await pilot.press("u", "u")
+                    self.assertIn("still pending", str(status.render()))
+                    loader.assert_called_once_with("Tasks")
+                    release.set()
+                    for _ in range(100):
+                        if not tasks._read_pending:
+                            break
+                        await pilot.pause(0.02)
+                    self.assertFalse(tasks._read_pending)
+                    self.assertEqual(tasks.snapshot.items, ())
+                finally:
+                    release.set()
+            other.tasks_file.unlink()
+            await pilot.press("u")
+            await self.section_loaded(pilot)
+            self.assertEqual([x.status for x in tasks.snapshot.items], ["todo", "Unavailable"])
+            self.assertIn("files are missing", tasks.snapshot.items[1].details)
+
+    async def test_sections_report_project_permission_denied_without_leaking_path(self):
+        other = self.two_projects()
+        read = sections.read_tasks_jsonl
+
+        def unreadable(path):
+            if path == other.tasks_file:
+                raise PermissionError("restricted/private-path")
+            return read(path)
+
+        async with ui.TasksUI(menu=True).run_test(size=(80, 24)) as pilot:
+            with mock.patch.object(sections, "read_tasks_jsonl", side_effect=unreadable):
+                await pilot.press("down", "enter")
+                tasks = await self.section_loaded(pilot)
+                self.assertEqual([x.status for x in tasks.snapshot.items], ["todo", "Unavailable"])
+                await pilot.press("down", "enter")
+                self.assertIn("Read access denied", pilot.app.screen.item.details)
+                self.assertNotIn("private-path", pilot.app.screen.item.details)
+                await pilot.press("escape", "escape", "down", "enter")
+                agents = await self.section_loaded(pilot)
+                self.assertEqual(agents.snapshot.items[-1].status, "Unavailable")
+                await pilot.press("escape", "down", "enter")
+                runs = await self.section_loaded(pilot)
+                self.assertEqual(runs.snapshot.items[0].status, "Unavailable")
 
     async def test_errors_empty_help_small_terminal_and_unavailable_sections(self):
         (self.root / "projects" / "one.json").write_text("bad config")

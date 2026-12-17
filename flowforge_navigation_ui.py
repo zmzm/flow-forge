@@ -11,6 +11,7 @@ from textual import events
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
 from textual.screen import ModalScreen, Screen
+from textual.timer import Timer
 from textual.widgets import DataTable, Footer, Header, OptionList, Static
 from textual.widgets.option_list import Option
 
@@ -18,6 +19,7 @@ from flowforge_config import RuntimeContext, resolve_context
 from flowforge_navigation import ProjectListing, inspect_project, load_project_overview
 from flowforge_sections import Item, Section, load_section
 
+SECTION_READ_TIMEOUT = 10.0
 MENU_SECTIONS = ("Projects", "Tasks", "Agents", "Runs", "Approvals", "Integrations")
 
 
@@ -123,6 +125,8 @@ class SectionScreen(Screen):
         self.snapshot = Section((), "")
         self.loading = False
         self._generation = 0
+        self._read_timeout: Timer | None = None
+        self._read_pending = False
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -142,6 +146,8 @@ class SectionScreen(Screen):
             {"Agents": "Profile", "Runs": "Recorded", "Tasks": "Queue"}.get(self.section, "Status")
         )
 
+        self.action_refresh()
+
     def on_resize(self, event: events.Resize) -> None:
         compact = event.size.width < 60 or event.size.height < 18
         self.query_one("#section_preview", Static).display = not compact
@@ -153,15 +159,34 @@ class SectionScreen(Screen):
     def on_screen_resume(self) -> None:
         self.app.sub_title = self.section
         self.query_one(DataTable).focus()
-        if not self._generation or self.loading:
-            self.action_refresh()
 
     def action_refresh(self) -> None:
+        if self._read_pending:
+            if not self.loading:
+                self.query_one("#section_status", Static).update(
+                    "Previous read still pending. Press u again when local access returns."
+                )
+            return
+        self._read_pending = True
         self.loading = True
         self._generation += 1
         self.query_one("#section_status", Static).update("Loading…")
         generation = self._generation
+        if self._read_timeout is not None:
+            self._read_timeout.stop()
+        self._read_timeout = self.set_timer(
+            SECTION_READ_TIMEOUT, lambda: self._read_timed_out(generation)
+        )
         self.run_worker(lambda: self._read(generation), thread=True)
+
+    def _read_timed_out(self, generation: int) -> None:
+        if self.loading and generation == self._generation:
+            self._apply(
+                generation,
+                Section((), "Read timed out. Check local project access; u retries."),
+            )
+            # A late result must not replace the timeout or a newer snapshot.
+            self._generation += 1
 
     def _read(self, generation: int) -> None:
         try:
@@ -169,11 +194,18 @@ class SectionScreen(Screen):
         except Exception:
             # A malformed registry must not crash the app or expose raw exception data.
             snapshot = Section((), "Unavailable. Check local configuration; u retries.")
-        self.app.call_from_thread(self._apply, generation, snapshot)
+        self.app.call_from_thread(self._read_finished, generation, snapshot)
+
+    def _read_finished(self, generation: int, snapshot: Section) -> None:
+        self._read_pending = False
+        self._apply(generation, snapshot)
 
     def _apply(self, generation: int, snapshot: Section) -> None:
-        if generation != self._generation or not self.is_active:
+        if generation != self._generation or not self.is_mounted:
             return
+        if self._read_timeout is not None:
+            self._read_timeout.stop()
+            self._read_timeout = None
         table = self.query_one(DataTable)
         old = self._current()
         scroll = table.scroll_y

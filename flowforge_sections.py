@@ -260,16 +260,21 @@ def load_section(section: str) -> Section:
     for project in projects:
         try:
             items.extend(_project_items(section, project))
-        except _READ_ERRORS:
+        except _READ_ERRORS as error:
             name = _label(project.registration)
+            if isinstance(error, PermissionError):
+                reason = "Read access denied for local project files. Check account access."
+            elif isinstance(error, FileNotFoundError):
+                reason = "Local files are missing. Check the workspace and queue configuration."
+            else:
+                reason = "Check local configuration, scope and read access."
             items.append(
                 Item(
                     (project.registration, None, None, None),
                     name,
                     section,
                     "Unavailable",
-                    f"Project: {name}\nCheck local configuration, "
-                    "scope and read access; u retries.",
+                    f"Project: {name}\n{reason} Press u to retry.",
                 )
             )
     empty = {
