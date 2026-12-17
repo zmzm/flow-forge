@@ -129,5 +129,40 @@ the strength of local fixtures.
 
 Local fixtures can show policy decisions, fail-closed boundaries and command
 construction. They do not prove authentication, permission inheritance, MCP
-invocation, usage, or cost on Pentagon. No production config switch or live
-provider run is required for this PR.
+invocation, usage, or cost on Pentagon.
+
+## OpenCode / Serena smoke check (2026-12-17)
+
+The execution container used OpenCode 1.19.6 and Serena 2.1.1.dev0
+(`46f5dca7a0847be965bee988b4efa3ca14cedb3b`). In the runner user's global
+OpenCode v1 config, `mcp.serena` is a local stdio server. Use a stable launcher
+from the pinned environment, not a package cache path:
+
+```sh
+serena start-mcp-server --project-from-cwd --agent-interface tools --enable-web-dashboard=false
+```
+
+This selects the current workspace and exposes individual tools in OpenCode
+without changing the shared Serena REPL setting. Check the effective config for
+project overrides that point to another machine. Allow only the required Serena
+navigation tools; leave edits and shell execution unavailable to the probe.
+These deployment settings are external to FlowForge.
+
+To repeat **with approval**, use a disposable Git repository with three distinct
+function literals. Require `serena_find_symbol` with `include_body` for each
+lookup and disable fallback reads. Check events and process identity, not just
+`opencode mcp list` or the final answer:
+
+1. The parent looks up the first function, then calls `task` once.
+2. One Explorer child looks up the second and returns its literal. The parent
+   reuses the result without repeating that lookup.
+3. The parent looks up the third after the child returns. Verify all three
+   literals, a single Serena PID throughout, and its exit with OpenCode.
+
+The native `opencode run` probe passed all three steps without a `read` fallback.
+Process sampling observed one Serena PID, which was gone after normal exit.
+Both roles used DeepSeek Flash; estimated cost was about $0.002, below the
+balance display's cent precision. This is not a savings comparison. The probe
+used explicit test roles, not a full FlowForge run or coordinator dispatch. It
+did not verify production permission inheritance, denied operations, Diagnostics,
+or recovery after interruption.
