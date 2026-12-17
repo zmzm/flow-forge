@@ -8,6 +8,7 @@ Tasks terminal UI.
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 from typing import Any, cast
@@ -16,6 +17,7 @@ from rich.markup import escape
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.coordinate import Coordinate
 from textual.screen import ModalScreen, Screen
 from textual.widgets import (
     Button,
@@ -49,7 +51,7 @@ from flowforge_theme import (
     COLOR_MUTED,
     COLOR_SUCCESS,
     COLOR_WARNING,
-    MIDNIGHT_PLUM,
+    theme_for_terminal,
 )
 
 FILTERS = ["all", "todo", "running", "failed", "done"]
@@ -705,6 +707,7 @@ class ProjectTasksScreen(Screen):
         self.filter_index = 0
         self.task_query = ""
         self.selected_index: int | None = None
+        self._marked_task_index: int | None = None
         self.read_error: str | None = None
         self.configuration_error: str | None = None
         self.selection_notice: str | None = None
@@ -1244,19 +1247,13 @@ class ProjectTasksScreen(Screen):
             ]
 
         table.clear()
+        self._marked_task_index = None
         for task in self.visible_tasks:
             try:
                 fmt_agents(task, self.context)
             except (OSError, ValueError, RuntimeError) as exc:
                 self.configuration_error = f"Configuration error: {exc}"
-            task_id = _workspace_label(task.get("id", "-"))
-            status = _workspace_label(task.get("status", "unknown"))
-            title = _workspace_label(task.get("title") or task_id)
-            cell = Text(overflow="ellipsis", no_wrap=True)
-            cell.append(status.upper(), style=f"bold {status_color(status)}")
-            cell.append(" · " + task_id, style=COLOR_FOCUS)
-            cell.append("\n" + title)
-            table.add_row(cell, height=2)
+            table.add_row(self._task_cell(task), height=2)
 
         if self.visible_tasks:
             idx = next(
@@ -1268,8 +1265,7 @@ class ProjectTasksScreen(Screen):
             table.move_cursor(row=idx, column=0)
             if idx == old_index:
                 table.scroll_to(y=old_scroll, animate=False)
-            self.selected_index = idx
-            self._render_details(self.visible_tasks[idx])
+            self._select_row(idx)
         else:
             self.selected_index = None
             self.query_one("#details", Static).update(
@@ -1295,9 +1291,33 @@ class ProjectTasksScreen(Screen):
             self.add_class("full-overview")
             self.query_one("#details_panel", VerticalScroll).focus()
 
+    @staticmethod
+    def _task_cell(task: dict[str, Any], *, selected: bool = False) -> Text:
+        task_id = _workspace_label(task.get("id", "-"))
+        status = _workspace_label(task.get("status", "unknown"))
+        title = _workspace_label(task.get("title") or task_id)
+        cell = Text(overflow="ellipsis", no_wrap=True)
+        cell.append("› " if selected else "  ", style=f"bold {COLOR_FOCUS}")
+        cell.append(status.upper(), style=f"bold {status_color(status)}")
+        cell.append(" · " + task_id, style=COLOR_FOCUS)
+        cell.append("\n  " + title)
+        return cell
+
     def _select_row(self, row_index: int) -> None:
         if row_index < 0 or row_index >= len(self.visible_tasks):
             return
+        previous = self._marked_task_index
+        table = self.query_one("#tasks_table", DataTable)
+        if previous != row_index:
+            if previous is not None and 0 <= previous < len(self.visible_tasks):
+                table.update_cell_at(
+                    Coordinate(previous, 0), self._task_cell(self.visible_tasks[previous])
+                )
+            table.update_cell_at(
+                Coordinate(row_index, 0),
+                self._task_cell(self.visible_tasks[row_index], selected=True),
+            )
+            self._marked_task_index = row_index
         self.selected_index = row_index
         self._render_details(self.visible_tasks[row_index])
 
@@ -1309,8 +1329,7 @@ class ProjectTasksScreen(Screen):
         row_index = event.coordinate.row
         if row_index < 0 or row_index >= len(self.visible_tasks):
             return
-        self.selected_index = row_index
-        self._render_details(self.visible_tasks[row_index])
+        self._select_row(row_index)
 
     def _selected_task(self) -> dict[str, Any] | None:
         table = self.query_one("#tasks_table", DataTable)
@@ -1454,9 +1473,12 @@ class TasksUI(App[None]):
     BINDINGS = [("escape", "back", "Back"), ("q", "quit", "Quit"), ("?", "help", "Help")]
 
     def __init__(self, context: RuntimeContext | None = None, *, menu: bool = False) -> None:
-        super().__init__()
-        self.register_theme(MIDNIGHT_PLUM)
-        self.theme = MIDNIGHT_PLUM.name
+        # Setting native ANSI here makes Textual use its actual NoColor filter,
+        # not RGB monochrome, when an operator requests NO_COLOR.
+        super().__init__(ansi_color=True if "NO_COLOR" in os.environ else None)
+        theme = theme_for_terminal(self.console.color_system, no_color=self.no_color)
+        self.register_theme(theme)
+        self.theme = theme.name
         if context is None and not menu:
             from flowforge_config import legacy_context
 

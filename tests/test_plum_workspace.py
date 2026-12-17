@@ -49,7 +49,10 @@ class PlumWorkspaceTests(ProjectCase, unittest.IsolatedAsyncioTestCase):
                 tasks = app.screen
                 table = tasks.query_one(DataTable)
                 details = tasks.query_one("#details_panel")
-                self.assertEqual(app.theme, ui.MIDNIGHT_PLUM.name)
+                self.assertEqual(
+                    app.theme,
+                    ui.theme_for_terminal(app.console.color_system, no_color=app.no_color).name,
+                )
                 self.assertEqual(table.region.y, details.region.y + 4)
                 self.assertLess(table.region.width, details.region.width)
                 self.assertIs(app.focused, table)
