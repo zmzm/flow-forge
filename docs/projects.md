@@ -451,3 +451,13 @@ duration is shown only for the matching history entry. Reported tokens/model
 come from recognized events for an explicitly recorded OpenCode session in the
 displayed tail: step counts are **not** whole-run totals. Missing observations
 are not estimated, and configured models are not presented as observed.
+
+
+### Accept the selected result
+
+In **History**, select the recorded attempt and press **a** to check eligibility.
+This only reads local evidence. If it is the current independently reviewed result,
+the confirmation shows the project, task, run and result fingerprint. **Enter** or
+**Esc** cancels (the default); **y** records acceptance for that exact result.
+A changed, expired, missing or ambiguous decision cannot be accepted. This uses
+the same operator decision as the CLI: no agent starts and the queue is not rewritten.
