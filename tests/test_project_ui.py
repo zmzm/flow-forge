@@ -14,11 +14,14 @@ from tests import _bootstrap as _bootstrap
 
 import flowforge_cli as cli
 import flowforge_config as config
+import flowforge_pool_migration as migration
 import flowforge_pool_models as models
 import flowforge_service as service
 import flowforge_storage as storage
 import flowforge_sync as discovery
 import pipeline_runner as pr
+from flowforge_pool_identity import read_valid_identity
+from tests.support.attempts import cancelled_attempt
 from tests.support.projects import ROOT, ProjectCase
 
 try:
@@ -436,6 +439,91 @@ class ProjectNavigationUITests(ProjectCase, unittest.IsolatedAsyncioTestCase):
             if isinstance(screen, navigation_ui.SectionScreen) and not screen.loading:
                 return screen
         self.fail("Section did not finish loading")
+
+    async def test_history_enter_opens_selected_attempt_and_esc_retraces_project(self):
+        other = self.two_projects()
+        migration.apply_import(other, actor="tester")
+        rows = pr.read_tasks_jsonl(other.tasks_file)
+        task_id = rows[0]["id"]
+        binding = read_valid_identity(other)
+        old, latest = (cancelled_attempt(other, binding, self.state, task_id) for _ in range(2))
+        rows[0]["history"] = [old, latest]
+        storage.write_tasks_jsonl(other.tasks_file, rows)
+        before = other.tasks_file.read_bytes()
+        app = ui.TasksUI(menu=True)
+        with mock.patch.object(ui.Execution, "open", side_effect=AssertionError("dispatched")):
+            async with app.run_test(size=(80, 24)) as pilot:
+                projects = await self.loaded(pilot)
+                await pilot.press("down", "enter", "h")
+                history = await self.section_loaded(pilot)
+                self.assertEqual(len(history.snapshot.items), 2)
+                await pilot.press("down", "enter")
+                panel = app.screen
+                self.assertIsInstance(panel, navigation_ui.SectionDetails)
+                for _ in range(100):
+                    if old["attempt_id"] in panel.details:
+                        break
+                    await pilot.pause(0.02)
+                self.assertIn(old["attempt_id"], panel.details)
+                self.assertIn("Project: two", panel.details)
+                self.assertNotIn(latest["attempt_id"], panel.details)
+                self.assertIn("No verified result", panel.details)
+                await pilot.press("escape")
+                self.assertIs(app.screen, history)
+                self.assertEqual(history.query_one(DataTable).cursor_row, 1)
+                await pilot.press("escape")
+                self.assertEqual(app.screen._selected_task()["id"], task_id)
+                self.assertEqual(app.screen.context.workspace, other.workspace)
+                await pilot.press("escape")
+                self.assertIs(app.screen, projects)
+                self.assertEqual(projects.query_one(DataTable).cursor_row, 1)
+        self.assertEqual(before, other.tasks_file.read_bytes())
+
+    async def test_dismissed_result_read_is_single_flight_and_late_delivery_is_ignored(self):
+        other = self.two_projects()
+        migration.apply_import(other, actor="tester")
+        rows = pr.read_tasks_jsonl(other.tasks_file)
+        binding = read_valid_identity(other)
+        rows[0]["history"] = [cancelled_attempt(other, binding, self.state, rows[0]["id"])]
+        storage.write_tasks_jsonl(other.tasks_file, rows)
+        release = threading.Event()
+        started = threading.Event()
+
+        def slow_read(*args):
+            started.set()
+            release.wait(5)
+            return "sensitive old value"
+
+        app = ui.TasksUI(menu=True)
+        with mock.patch.object(ui, "load_run_details", side_effect=slow_read) as reader:
+            try:
+                async with app.run_test(size=(80, 24)) as pilot:
+                    await self.loaded(pilot)
+                    await pilot.press("down", "enter", "h")
+                    history = await self.section_loaded(pilot)
+                    with mock.patch.object(navigation_ui, "SECTION_READ_TIMEOUT", 0.03):
+                        await pilot.press("enter")
+                        panel = app.screen
+                        for _ in range(100):
+                            if "timed out" in panel.details:
+                                break
+                            await pilot.pause(0.01)
+                        self.assertTrue(started.is_set())
+                        self.assertIn("timed out", panel.details)
+                        await pilot.press("escape", "enter")
+                        self.assertIs(app.screen, history)
+                        self.assertTrue(history.read_pending)
+                        reader.assert_called_once()
+                        release.set()
+                        for _ in range(100):
+                            if not history.read_pending:
+                                break
+                            await pilot.pause(0.01)
+                        self.assertFalse(history.read_pending)
+                        self.assertIn("timed out", panel.details)
+                        self.assertIs(app.screen, history)
+            finally:
+                release.set()
 
     async def test_keyboard_project_views_are_scoped_and_preserve_task_selection(self):
         other = self.two_projects()

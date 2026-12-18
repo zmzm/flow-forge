@@ -1,5 +1,8 @@
 """Read-only platform sections, including malformed and ambiguous local data."""
 
+import hashlib
+from dataclasses import replace
+from pathlib import Path
 from unittest import mock
 from uuid import uuid4
 
@@ -15,6 +18,8 @@ import flowforge_storage as storage
 import flowforge_sync as discovery
 from flowforge_pool_identity import read_valid_identity
 from flowforge_pool_models import RunRef
+from flowforge_run_evidence import digest_mapping
+from tests.support.attempts import cancelled_attempt
 from tests.support.projects import ProjectCase
 
 
@@ -32,37 +37,166 @@ class SectionTests(ProjectCase):
         storage.write_tasks_jsonl(self.context.tasks_file, [self.row])
 
     def record(self):
-        attempt = "iso-" + uuid4().hex
-        request = str(uuid4())
-        run = RunRef(self.binding.task_ref(self.task_id), uuid4())
-        root = self.state / "isolated-pilot-v1" / "runs" / attempt
-        return {
-            "runner_schema_version": 1,
-            "ref": {
-                "task_id": self.task_id,
-                "attempt_id": attempt,
-                "request_id": request,
-                "workspace": str(self.context.workspace),
-                "queue": str(self.context.tasks_file),
-            },
-            "phase": "terminal",
-            "outcome": "cancelled",
-            "dispatch_proven_absent": True,
-            "steps": [],
-            "reconciliation_receipts": [],
-            "attempt_id": attempt,
-            "request_id": request,
-            "platform_run_id": str(run.run_id),
-            "run_snapshot": {
-                "schema_version": 1,
-                "attempt_id": attempt,
-                "request_id": request,
-                "run": run.to_json(),
-                "run_root": str(root),
-                "worktree": str(root / "worktree"),
-            },
-            "log_path": "secret-from-log",
+        return cancelled_attempt(self.context, self.binding, self.state, self.task_id)
+
+    def sealed_attempt(self):
+        entry = self.record()
+        entry.pop("dispatch_proven_absent")
+        entry["outcome"] = "succeeded"
+        entry["steps"] = [
+            {
+                "step_id": "build",
+                "phase": "finished",
+                "permission_refs": [],
+                "outputs": [],
+                "observations": [],
+                "last_sequence": 0,
+                "process": {"pid": 42, "identity": "fixture"},
+                "snapshot": {
+                    "role": "implementer",
+                    "runner": "opencode",
+                    "native_binding": "build",
+                    "digest": "fixture",
+                    "model": "fixture-model",
+                    "instructions_digest": None,
+                    "config_digest": None,
+                    "resolved_from": {},
+                },
+                "result": {
+                    "outcome": "succeeded",
+                    "cleanup_confirmed": True,
+                    "return_code": 0,
+                    "error_category": None,
+                    "session": None,
+                },
+            }
+        ]
+        snap = entry["run_snapshot"]
+        snap.update(base_revision="1" * 40, task_revision=1)
+        bundle = Path(snap["run_root"]) / "bundle"
+        bundle.mkdir(parents=True)
+        data = b"private file contents must never render"
+        (bundle / "result.patch").write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        manifest = {
+            "schema_version": 1,
+            "attempt_id": entry["attempt_id"],
+            "run": snap["run"],
+            "snapshot_digest": digest_mapping(snap),
+            "base_revision": snap["base_revision"],
+            "result_revision": "a" * 40,
+            "diff_digest": digest,
+            "artifact_digests": {"result.patch": digest},
+            "checks": [{"step_id": "build", "outcome": "succeeded", "duration_sec": 1.25}],
         }
+        fingerprint = digest_mapping(manifest)
+        storage.atomic_json(
+            bundle / "manifest.json", {**manifest, "implementation_fingerprint": fingerprint}
+        )
+        entry["result_evidence"] = {
+            "manifest": str(bundle / "manifest.json"),
+            "implementation_fingerprint": fingerprint,
+        }
+        key = str(uuid4())
+        target = {
+            "run": snap["run"],
+            "request_id": entry["request_id"],
+            "task_revision": 1,
+            "fingerprint": fingerprint,
+            "base": snap["base_revision"],
+        }
+        receipt = {
+            "target": target,
+            "review_id": key,
+            "verdict": "passed",
+            "reviewer_run": RunRef(self.binding.task_ref(self.task_id), uuid4()).to_json(),
+            "criteria_path": "/untrusted/path",
+            "findings": ["secret-review-body"],
+        }
+        return entry, receipt
+
+    def test_open_specific_historical_bundle_and_review_without_trusting_paths(self):
+        old, receipt = self.sealed_attempt()
+        newest = self.record()
+        self.row["history"] = [old, newest]
+        self.save()
+        path, data = review._store(self.context, self.task_id)
+        data["reviews"] = [
+            receipt,
+            {
+                **receipt,
+                "target": {**receipt["target"], "fingerprint": "other"},
+                "review_id": str(uuid4()),
+                "verdict": "changes_requested",
+            },
+        ]
+        review._save(path, data)
+        before = (path.read_bytes(), self.context.tasks_file.read_bytes())
+        with (
+            mock.patch.object(review, "_criteria", side_effect=AssertionError("followed criteria")),
+            mock.patch.object(
+                sections, "verified_manifest", wraps=sections.verified_manifest
+            ) as verify,
+        ):
+            rows = sections.load_project_section("Runs", self.context, self.task_id).items
+            verify.assert_not_called()
+            self.assertIn("No verified", sections.load_run_details(self.context, rows[0]))
+            verify.assert_not_called()
+            body = sections.load_run_details(self.context, rows[1])
+            verify.assert_called_once()
+            for value in (
+                old["attempt_id"],
+                receipt["review_id"],
+                "Recorded review: passed",
+                "Verified isolated result bundle",
+                "a" * 40,
+                "result.patch",
+                "1.25 s",
+                "fixture-model",
+            ):
+                self.assertIn(value, body)
+            for value in (
+                newest["attempt_id"],
+                "changes_requested",
+                "private file contents",
+                "secret-review-body",
+                "secret-from-log",
+            ):
+                self.assertNotIn(value, body)
+            self.assertEqual(before, (path.read_bytes(), self.context.tasks_file.read_bytes()))
+            (Path(old["result_evidence"]["manifest"]).parent / "result.patch").write_bytes(
+                b"tampered"
+            )
+            body = sections.load_run_details(self.context, rows[1])
+            self.assertIn("No verified result", body)
+            self.assertNotIn(receipt["review_id"], body)
+            self.row["history"] = [newest]
+            self.save()
+            self.assertIn(
+                "changed or disappeared", sections.load_run_details(self.context, rows[1])
+            )
+
+    def test_rebound_run_ref_or_project_does_not_open_neighbor(self):
+        entry = self.record()
+        self.row["history"] = [entry]
+        self.save()
+        selected = sections.load_project_section("Runs", self.context, self.task_id).items[0]
+        self.assertIn(
+            "unavailable",
+            sections.load_run_details(
+                self.context, replace(selected, key=("elsewhere", *selected.key[1:]))
+            ),
+        )
+        request = str(uuid4())
+        entry["request_id"] = entry["run_snapshot"]["request_id"] = entry["ref"]["request_id"] = (
+            request
+        )
+        self.save()
+        with mock.patch.object(sections, "_result_details") as detail:
+            self.assertIn(
+                "changed or disappeared", sections.load_run_details(self.context, selected)
+            )
+            detail.assert_not_called()
 
     def test_quarantines_bad_registration_but_keeps_both_local_id_scopes(self):
         workspace = self.base / "other"

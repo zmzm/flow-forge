@@ -421,3 +421,16 @@ are omitted from project status. Unknown SQLite schemas produce an inspection is
 `watch-task.py --json` without project flags retains its original schema-version-1
 contract for external status consumers. `watch-task.py --project NAME --json` uses the
 new CLI envelope instead. External status consumers need no change.
+
+
+### Inspect one recorded attempt
+
+In a registered project's task list, select a task and press **h**. Select the
+attempt you want (newest first) and press **Enter** to inspect its outcome,
+recorded steps and, when available, verified result commit and artifact names.
+The review verdict, if present, is a historical receipt for that exact result,
+not an approval action or a statement about whether it can be accepted now.
+Native attempts without a sealed bundle still show their recorded outcome;
+older, unversioned history and archive log files are not treated as results.
+**Esc** returns to the same attempt, and **Esc** again to the selected task.
+Navigation does not run a model or change the queue.
