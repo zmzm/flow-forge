@@ -17,6 +17,7 @@ from rich.markup import escape
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.coordinate import Coordinate
 from textual.geometry import Size
@@ -40,7 +41,7 @@ from flowforge_config import RuntimeContext
 from flowforge_execution import Execution, preflight
 from flowforge_models import StepConfig
 from flowforge_navigation import ProjectScope, project_scope
-from flowforge_navigation_ui import NavigationHelp, ProjectsScreen, SectionScreen
+from flowforge_navigation_ui import DetailReader, NavigationHelp, ProjectsScreen, SectionScreen
 from flowforge_pool_identity import IdentityConflict, read_valid_identity
 from flowforge_runner_config import resolve_step
 from flowforge_runners import RunnerReport, get_runner
@@ -49,6 +50,7 @@ from flowforge_sections import (
     load_attention,
     load_project_section,
     load_run_details,
+    load_saved_log,
 )
 from flowforge_theme import (
     COLOR_DIM,
@@ -789,6 +791,7 @@ class ProjectTasksScreen(Screen):
         ("p", "task_profile", "Task profile"),
         ("c", "clear_events", "Clear Feed"),
         ("l", "toggle_logs", "Logs"),
+        Binding("a", "saved_log", "Saved log", show=False),
     ]
 
     def __init__(self, context: RuntimeContext) -> None:
@@ -810,6 +813,7 @@ class ProjectTasksScreen(Screen):
         self.run_lock: Execution | None = None
         self.quit_after_run = False
         self.current_model = "per-agent"
+        self._archive_reader = DetailReader()
         self.current_agent = "-"
         self.current_step = "-"
         self.current_session = "-"
@@ -879,7 +883,9 @@ class ProjectTasksScreen(Screen):
             table.scroll_to(y=scroll, animate=False)
 
     def _focus_workspace(self) -> None:
-        if self.has_class("full-overview"):
+        if self.has_class("show-logs"):
+            self.query_one("#events_feed", RichLog).focus()
+        elif self.has_class("full-overview"):
             self.query_one("#details_panel", VerticalScroll).focus()
         else:
             self.query_one("#tasks_table", DataTable).focus()
@@ -1002,12 +1008,25 @@ class ProjectTasksScreen(Screen):
     def action_project_integrations(self) -> None:
         cast("TasksUI", self.app).open_project_section(self, "Integrations")
 
+    def action_saved_log(self) -> None:
+        if not self.has_class("show-logs"):
+            return
+        task = self._selected_task()
+        if self.context.legacy or not task or self.read_error:
+            self._set_status("Open a registered project and select a readable task for saved logs.")
+            return
+        task_id = task["id"]
+        if not self._archive_reader.open(
+            self, "Saved log", lambda: load_saved_log(self.context, task_id)
+        ):
+            self._set_status("Previous archive read still pending; try again once it finishes.")
+
     def action_toggle_logs(self) -> None:
         self.toggle_class("show-logs")
         self.query_one("#events_feed", RichLog).can_focus = self.has_class("show-logs")
         if self.has_class("show-logs"):
             self.query_one("#events_feed", RichLog).focus()
-            self._set_status("This screen’s event feed · no archived log opened · Esc closes")
+            self._set_status("Live event feed · a opens selected task’s saved log · Esc closes")
         else:
             self._focus_workspace()
             self._set_status("Overview")
@@ -1697,6 +1716,9 @@ class TasksUI(App[None]):
                 title,
                 lambda: load_project_section(section, context, task_id),
                 location=f"{context.project_id} / ",
+                load_archive=(lambda item: load_saved_log(context, task_id, item))
+                if section == "Runs" and task_id is not None
+                else None,
                 load_detail=(lambda item: load_run_details(context, item))
                 if section == "Runs"
                 else None,

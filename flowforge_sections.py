@@ -5,8 +5,10 @@ from __future__ import annotations
 import re
 from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
+from flowforge_archive import archived_log
 from flowforge_attempts import platform_run_ref, validated_runner_records
 from flowforge_config import RuntimeContext, config_home, state_home
 from flowforge_navigation import ProjectScope, project_scope
@@ -192,6 +194,16 @@ def _result_details(context: RuntimeContext, task_id: str, entry: Task) -> str:
     return "\n".join(lines)
 
 
+def _run_selection(task_id: str, entry: Task, binding: IdentityBinding | None) -> RunSelection:
+    ref = entry["ref"]
+    return RunSelection(
+        ref["attempt_id"],
+        ref["request_id"],
+        entry.get("platform_run_id") or (entry.get("platform_run_ref") or {}).get("run_id"),
+        binding.task_ref(task_id) if binding else None,
+    )
+
+
 def _project_items(
     section: str,
     project: RegistrationView,
@@ -270,6 +282,61 @@ def _project_items(
         tasks = [task for task in tasks if task["id"] == selected_task]
         if not tasks:
             raise ValueError("Selected task disappeared")
+    if section == "Logs":
+        if selected_task is None or len(tasks) != 1:
+            raise ValueError("A single selected task is required")
+        row = tasks[0]
+        if selected_run is not None:
+            records = validated_runner_records(context, tasks)
+            matches = []
+            for task_id, entry in records:
+                _validate_attempt(task_id, entry, binding)
+                if _run_selection(task_id, entry, binding) == selected_run:
+                    matches.append(entry)
+            if len(matches) != 1:
+                return []
+            record = matches[0]
+            attempt, path = record["attempt_id"], record.get("log_path")
+        else:
+            path = row.get("last_run_log")
+            attempt = row.get("attempt_id")
+            if attempt is None and isinstance(path, str):
+                attempt = Path(path).stem
+            if row.get("execution_project", context.project_id) != context.project_id or row.get(
+                "execution_workspace", str(context.workspace)
+            ) != str(context.workspace):
+                raise ValueError("Task log belongs to another execution scope")
+        # A legacy duration is usable only for this exact attempt and saved reference.
+        receipts = [
+            rec
+            for rec in row.get("history", [])
+            if isinstance(rec, dict)
+            and rec.get("attempt_id") == attempt
+            and rec.get("log_path") == path
+        ]
+        receipt = receipts[0] if len(receipts) == 1 else {}
+        duration = receipt.get("duration_sec")
+        # No model or token inference from an unbound JSON line in a command/prompt.
+        sessions = {receipt["session_id"]} if isinstance(receipt.get("session_id"), str) else set()
+        if selected_run is not None:
+            sessions.update(
+                step["session"]["native_id"]
+                for step in record["steps"]
+                if isinstance(step.get("session"), dict) and step["session"]["runner"] == "opencode"
+            )
+        elif row.get("attempt_id") == attempt and isinstance(row.get("session_id"), str):
+            sessions.add(row["session_id"])
+        return [
+            item(
+                _label(selected_task),
+                "Archive",
+                "Task: "
+                + _label(selected_task)
+                + "\n"
+                + archived_log(context.runs_dir, selected_task, attempt, path, duration, sessions),
+                selected_task,
+            )
+        ]
     if section in {"Runs", "Approvals"}:
         records = validated_runner_records(context, tasks)
         for task_id, entry in records:
@@ -279,12 +346,7 @@ def _project_items(
         runs = []
         for task_id, entry in reversed(records):
             ref = entry["ref"]
-            selection = RunSelection(
-                ref["attempt_id"],
-                ref["request_id"],
-                entry.get("platform_run_id") or (entry.get("platform_run_ref") or {}).get("run_id"),
-                binding.task_ref(task_id) if binding else None,
-            )
+            selection = _run_selection(task_id, entry, binding)
             if selected_run is not None and selected_run != selection:
                 continue
             snapshot = entry.get("run_snapshot")
@@ -310,7 +372,8 @@ def _project_items(
                     f"Task: {_label(task_id)}\nAttempt: {_label(attempt)}\n"
                     f"Recorded phase: {phase} · Outcome: {outcome}\n"
                     f"Last recorded step: {last} · Steps: {len(entry['steps'])}\n"
-                    f"Source: {source}. Live status and usage unknown."
+                    f"Source: {source}. Live status and whole-run usage unknown."
+                    + (" Press l in History for saved log metrics." if selected_task else "")
                     + (_result_details(context, task_id, entry) if selected_run else ""),
                     task_id,
                     attempt,
@@ -428,10 +491,11 @@ def load_project_section(
         # Match the exact registration and locators, not a local task ID or a display name.
         if context.config_file is None:
             raise ValueError("Project is not registered")
+        views = read_registration_views(context.config_dir)
         view = next(
             (
                 view
-                for view in read_registration_views(context.config_dir)
+                for view in views
                 if view.context is not None
                 and view.registration == context.project_id
                 and project_scope(view.context) == project_scope(context)
@@ -440,6 +504,17 @@ def load_project_section(
         )
         if view is None:
             raise ValueError("Project registration changed")
+        if section == "Logs" and any(
+            other is not view
+            and (
+                other.context is None
+                or other.context.runs_dir.resolve() == context.runs_dir.resolve()
+            )
+            for other in views
+        ):
+            return Section(
+                (), "Cannot establish exclusive project ownership of the runs directory."
+            )
         rows = _project_items(
             section, view, selected_task=task_id, selected_run=selected_run, verify_runs=False
         )
@@ -493,3 +568,15 @@ def load_run_details(context: RuntimeContext, item: Item) -> str:
     if len(section.items) != 1:
         return section.message
     return section.items[0].details
+
+
+def load_saved_log(context: RuntimeContext, task_id: str, item: Item | None = None) -> str:
+    if item is not None and (
+        item.run is None
+        or item.key != (context.project_id, project_scope(context), task_id, item.run.attempt_id)
+    ):
+        return "Selected attempt is unavailable in this project."
+    section = load_project_section(
+        "Logs", context, task_id, selected_run=item.run if item else None
+    )
+    return section.items[0].details if len(section.items) == 1 else section.message
