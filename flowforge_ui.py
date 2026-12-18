@@ -8,20 +8,23 @@ Tasks terminal UI.
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 from typing import Any, cast
 
 from rich.markup import escape
 from rich.text import Text
+from textual import events
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.coordinate import Coordinate
+from textual.geometry import Size
 from textual.screen import ModalScreen, Screen
 from textual.widgets import (
     Button,
     DataTable,
     Footer,
-    Header,
     Input,
     OptionList,
     RichLog,
@@ -31,14 +34,27 @@ from textual.widgets import (
 
 import flowforge_profile_selection as profiles
 import pipeline_runner as runner
+from flowforge_attempts import validated_runner_records
 from flowforge_cli import ui_main as main
 from flowforge_config import RuntimeContext
 from flowforge_execution import Execution, preflight
 from flowforge_models import StepConfig
 from flowforge_navigation import ProjectScope, project_scope
-from flowforge_navigation_ui import MainMenuScreen, NavigationHelp, ProjectsScreen
+from flowforge_navigation_ui import NavigationHelp, ProjectsScreen, SectionScreen
+from flowforge_pool_identity import IdentityConflict, read_valid_identity
 from flowforge_runner_config import resolve_step
 from flowforge_runners import RunnerReport, get_runner
+from flowforge_sections import _validate_attempt, load_attention, load_project_section
+from flowforge_theme import (
+    COLOR_DIM,
+    COLOR_ERROR,
+    COLOR_FOCUS,
+    COLOR_INFO,
+    COLOR_MUTED,
+    COLOR_SUCCESS,
+    COLOR_WARNING,
+    theme_for_terminal,
+)
 
 FILTERS = ["all", "todo", "running", "failed", "done"]
 EVENT_TEXT_LIMIT = 2_000
@@ -150,17 +166,21 @@ def fmt_agents(task: dict[str, Any], context=None) -> str:
     return ", ".join(agents.get(step["id"], "Codex") for step in step_configs)
 
 
+def _workspace_label(value: object) -> str:
+    return "".join(char if char.isprintable() else " " for char in str(value))
+
+
 def status_color(status: str) -> str:
     s = status.lower()
     if s == "done":
-        return "green"
+        return COLOR_SUCCESS
     if s == "failed":
-        return "red"
+        return COLOR_ERROR
     if s == "running":
-        return "cyan"
-    if s == "todo":
-        return "yellow"
-    return "magenta"
+        return COLOR_INFO
+    if s in {"blocked", "review"}:
+        return COLOR_WARNING
+    return COLOR_MUTED
 
 
 class EditTaskScreen(ModalScreen[dict[str, Any] | None]):
@@ -576,104 +596,194 @@ class ProfileScreen(ModalScreen[RuntimeContext | None]):
         self.dismiss(None)
 
 
-class ProjectTasksScreen(Screen):
+class TaskSearchScreen(ModalScreen[str | None]):
     DEFAULT_CSS = """
-    Screen {
-        layout: vertical;
-        background: #0a0f16;
-        color: #d8e5f5;
-    }
-
-    #project_path { height: 2; margin: 0 1; }
-
-    #toolbar {
-        height: 2;
-        margin: 0 1;
-        color: #99b4d4;
-    }
-
-    #main {
-        height: 1fr;
-        margin: 0 1;
-    }
-
-    #table_panel {
-        width: 2fr;
-        border: round #244463;
-        margin-right: 1;
-        padding: 0 1;
-    }
-
-    #details_panel {
-        width: 1fr;
-        border: round #244463;
-        padding: 0 1;
-        background: #0c141f;
-    }
-
-    #details_title {
-        height: 1;
-        color: #90d0ff;
-        text-style: bold;
-        margin-bottom: 1;
-    }
-
-    #events_panel {
-        height: 1fr;
-        min-height: 4;
-        max-height: 12;
-        margin: 0 1;
-        border: round #2f4f6e;
-        background: #0b131d;
-        padding: 0 1;
-    }
-
-    #events_header {
-        height: 1;
-        color: #8de3ff;
-        text-style: bold;
-        margin-bottom: 1;
-    }
-
-    #events_feed {
-        height: 1fr;
-        border: tall #1b3349;
-        background: #07101a;
-        color: #dbe7f3;
-    }
-
-    #status {
-        height: 1;
-        margin: 0 1 1 1;
-        color: #b8cde6;
+    TaskSearchScreen { align: center middle; background: $background 80%; }
+    TaskSearchScreen Vertical {
+        width: 90%; max-width: 62; height: auto;
+        border: round $primary; background: $surface; padding: 1;
     }
     """
+    BINDINGS = [("escape", "cancel", "Cancel")]
 
-    DEFAULT_CSS += """
-    #details { height: auto; }
-    ProjectTasksScreen.compact #main { layout: vertical; min-height: 7; }
-    ProjectTasksScreen.compact #table_panel {
-        width: 1fr; height: 1fr; min-height: 4; margin-right: 0;
+    def __init__(self, value: str) -> None:
+        super().__init__()
+        self.value = value
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static("Filter tasks by title or ID · Enter applies · empty clears")
+            yield Input(value=self.value, placeholder="Title or task ID", id="task_search")
+
+    def on_mount(self) -> None:
+        self.query_one(Input).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self.dismiss(event.value.strip())
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class WorkspaceDetails(Static):
+    """Style the existing overview without changing the evidence it reports."""
+
+    def __init__(self) -> None:
+        super().__init__("Select a task", id="details")
+        self._sections: tuple[str, ...] = ()
+        self._layout_key: tuple[int, bool] | None = None
+
+    def show_message(self, message: str) -> None:
+        self._sections = ()
+        self._layout_key = None
+        self.update(message)
+
+    def set_sections(self, *sections: str) -> None:
+        self._sections = sections
+        self._layout_key = None
+        self._compose_overview()
+
+    def on_resize(self) -> None:
+        self._compose_overview()
+
+    def _compose_overview(self) -> None:
+        if not self._sections:
+            return
+        panel = self.parent
+        if not isinstance(panel, VerticalScroll):
+            return
+        width = max(panel.scrollable_content_region.width - 1, 1)
+        roomy = self.screen.has_class("roomy-workspace")
+        key = (width, roomy)
+        if self._layout_key == key:
+            return
+        self._layout_key = key
+        theme = self.app.current_theme
+        divider = theme.variables["plum-divider"]
+        muted = theme.variables["plum-muted"]
+        rule = f"[{divider}]{'─' * width}[/]"
+        tab_rule = (
+            f"[{theme.primary}]{'━' * min(10, width)}[/][{divider}]{'─' * max(width - 10, 0)}[/]"
+        )
+        tabs = f"[b {theme.primary}]Overview[/]    [{muted}]h History   l Logs[/]"
+        spacer = "\n\n" if roomy else "\n"
+        heading, *sections = self._sections
+        content = heading.rstrip() + spacer + tabs + "\n" + tab_rule
+        for index, section in enumerate(sections):
+            content += spacer + section.rstrip()
+            if index != len(sections) - 1:
+                content += "\n" + rule
+        self.update(content)
+
+
+class WorkspaceTaskTable(DataTable[Text]):
+    """Fit the single task column without touching rows or cursor on resize."""
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.fit_task_column()
+
+    def fit_task_column(self) -> None:
+        padding = self.cell_padding * 2
+        viewport_width = self.scrollable_content_region.width
+        if not self.columns or viewport_width <= padding:
+            return
+        column = next(iter(self.columns.values()))
+        width = viewport_width - padding
+        if column.width != width:
+            column.width = width
+            self.virtual_size = Size(viewport_width, self.virtual_size.height)
+            self.notify_style_update()
+
+
+class ProjectTasksScreen(Screen):
+    DEFAULT_CSS = """
+    ProjectTasksScreen {
+        layout: vertical;
+        background: $surface;
+        color: $foreground;
     }
-    ProjectTasksScreen.compact #details_panel { width: 1fr; height: 3; }
-    ProjectTasksScreen.compact #details_title { display: none; }
-    ProjectTasksScreen.compact #events_panel { height: 3; min-height: 3; }
-    ProjectTasksScreen.compact #events_header { display: none; }
-    ProjectTasksScreen.compact #events_feed { border: none; }
+    #project_path {
+        height: 2; padding: 0 1; background: $panel;
+        border-bottom: solid $plum-divider;
+    }
+    #toolbar {
+        height: 2; margin: 0 1; color: $plum-muted; background: $surface;
+        border-top: solid $plum-divider;
+    }
+    #main { height: 1fr; margin: 0 1; min-height: 7; }
+    #table_panel {
+        width: 1fr; min-width: 24;
+        border: round $plum-divider; margin-right: 1; padding: 0 1;
+        background: $background;
+    }
+    #table_panel:focus-within { border: round $primary; }
+    #task_count { height: 1; color: $plum-muted; }
+    #task_filter_hint { height: 1; color: $accent; }
+    ProjectTasksScreen.roomy-workspace #main { margin: 1 2; }
+    ProjectTasksScreen.roomy-workspace #table_panel { padding: 1 1; }
+    ProjectTasksScreen.roomy-workspace #details_panel { padding: 1 2; }
+    ProjectTasksScreen.tight-desktop #main { margin: 1 2 0 2; }
+    ProjectTasksScreen.tight-desktop #table_panel { padding: 1 1 0 1; }
+    ProjectTasksScreen.tight-desktop #details_panel { padding: 1 2 0 2; }
+    ProjectTasksScreen.roomy-workspace #task_filter_hint {
+        height: 3; margin: 1 0; padding: 0 1; background: $surface;
+        border: round $plum-divider;
+    }
+    #tasks_table {
+        height: 1fr; background: $background; overflow-x: hidden; scrollbar-gutter: stable;
+    }
+    #tasks_table, #details_panel {
+        scrollbar-background: $background;
+        scrollbar-color: $plum-divider;
+        scrollbar-size-vertical: 1;
+    }
+    #tasks_table > .datatable--cursor { background: $plum-selection; text-style: bold; }
+    #tasks_table:focus > .datatable--cursor {
+        background: $plum-selection; color: $foreground; text-style: bold;
+    }
+    #details_panel {
+        width: 2fr; border: round $plum-divider;
+        padding: 0 1; background: $background;
+    }
+    #details_panel:focus { border: round $primary; }
+    #details { height: auto; }
+    #events_panel {
+        height: 1; margin: 0 1; opacity: 0%; background: $background;
+    }
+    #events_header { display: none; height: 1; color: $plum-muted; }
+    #events_feed { height: 1fr; background: $background; }
+    ProjectTasksScreen.show-logs #events_panel {
+        height: 1fr; min-height: 4; max-height: 12;
+        opacity: 100%; border: round $plum-divider;
+    }
+    ProjectTasksScreen.show-logs #events_header { display: block; }
+    #status { height: 1; margin: 0 1; color: $plum-muted; }
+    ProjectTasksScreen.compact #main { layout: vertical; }
+    ProjectTasksScreen.compact #table_panel { width: 1fr; height: 1fr; min-height: 4; margin: 0; }
+    ProjectTasksScreen.compact #toolbar { height: 1; border: none; }
+    ProjectTasksScreen.compact #details_panel { width: 1fr; height: 4; }
+    ProjectTasksScreen.compact.full-overview #table_panel { display: none; }
+    ProjectTasksScreen.compact.full-overview #details_panel { height: 1fr; }
+    ProjectTasksScreen.compact.show-logs #events_panel { height: 5; min-height: 4; }
+    ProjectTasksScreen.compact.show-logs #events_header { display: none; }
     """
 
     BINDINGS = [
         ("q", "quit", "Quit (stop/wait)"),
         ("escape", "back", "Back"),
         ("u", "refresh", "Refresh"),
-        ("f", "cycle_filter", "Filter"),
+        ("f", "cycle_filter", "Status"),
+        ("slash", "search_tasks", "Search"),
         ("r", "run_selected", "Run"),
         ("s", "stop_run", "Stop"),
         ("e", "edit_selected", "Edit"),
         ("g", "edit_steps_config", "Config"),
         ("w", "project_profile", "Project profile"),
+        ("h", "task_runs", "Task runs"),
+        ("i", "project_integrations", "Project settings"),
         ("p", "task_profile", "Task profile"),
         ("c", "clear_events", "Clear Feed"),
+        ("l", "toggle_logs", "Logs"),
     ]
 
     def __init__(self, context: RuntimeContext) -> None:
@@ -682,7 +792,9 @@ class ProjectTasksScreen(Screen):
         self.tasks: list[dict[str, Any]] = []
         self.visible_tasks: list[dict[str, Any]] = []
         self.filter_index = 0
+        self.task_query = ""
         self.selected_index: int | None = None
+        self._marked_task_index: int | None = None
         self.read_error: str | None = None
         self.configuration_error: str | None = None
         self.selection_notice: str | None = None
@@ -702,44 +814,76 @@ class ProjectTasksScreen(Screen):
         self.spinner_index = 0
 
     def compose(self) -> ComposeResult:
-        yield Header()
         yield Static(
-            escape(f"Project: {self.context.project_id}\nWorkspace: {self.context.workspace}"),
+            f"[{COLOR_FOCUS}]■[/] [b]FlowForge[/b] / Projects / {escape(self.context.project_id)}",
             id="project_path",
         )
-        yield Static("", id="toolbar")
-
         with Horizontal(id="main"):
             with Vertical(id="table_panel"):
-                yield DataTable(id="tasks_table")
+                yield Static("", id="task_count")
+                yield Static("", id="task_filter_hint")
+                yield WorkspaceTaskTable(
+                    id="tasks_table", show_header=False, cursor_foreground_priority="renderable"
+                )
             with VerticalScroll(id="details_panel"):
-                yield Static("TASK DETAILS", id="details_title")
-                yield Static("Select a task", id="details")
+                yield WorkspaceDetails()
 
         with Vertical(id="events_panel"):
             yield Static("", id="events_header")
             yield RichLog(id="events_feed", highlight=True, wrap=True)
 
         yield Static("", id="status")
+        yield Static("", id="toolbar")
         yield Footer()
 
     def on_mount(self) -> None:
-        table = self.query_one("#tasks_table", DataTable)
+        table = self.query_one(WorkspaceTaskTable)
         table.cursor_type = "row"
-        table.add_columns("ID", "Status", "Agents", "Log")
+        table.add_column("Task", width=1)
+        table.call_after_refresh(table.fit_task_column)
+        self.query_one("#events_feed", RichLog).can_focus = False
         self._update_events_header()
         self.set_interval(0.15, self._tick_spinner)
         self._load_and_render()
         self._set_status("Ready")
 
     def on_resize(self, event) -> None:
-        self.set_class(event.size.width < 90 or event.size.height < 30, "compact")
+        self.set_class(event.size.width < 90, "compact")
+        roomy = event.size.width >= 90 and event.size.height >= 29
+        changed = roomy != self.has_class("roomy-workspace")
+        self.set_class(roomy, "roomy-workspace")
+        self.set_class(roomy and event.size.height <= 32, "tight-desktop")
+        self._render_workspace_keys()
+        if changed:
+            self._render_task_cells()
+            self.query_one(WorkspaceDetails)._compose_overview()
+
+    def _render_task_cells(self) -> None:
+        table = self.query_one("#tasks_table", DataTable)
+        if not table.columns:
+            return
+        scroll = table.scroll_y
+        table.clear()
+        for index, task in enumerate(self.visible_tasks):
+            table.add_row(
+                self._task_cell(task, selected=index == self.selected_index),
+                height=4 if self.has_class("roomy-workspace") else 2,
+            )
+        if self.selected_index is not None:
+            table.move_cursor(row=self.selected_index)
+            table.scroll_to(y=scroll, animate=False)
+
+    def _focus_workspace(self) -> None:
+        if self.has_class("full-overview"):
+            self.query_one("#details_panel", VerticalScroll).focus()
+        else:
+            self.query_one("#tasks_table", DataTable).focus()
 
     def on_screen_resume(self) -> None:
         self.app.sub_title = self.context.project_id
         self._load_and_render()
         self._set_status("Ready")
-        self.query_one("#tasks_table", DataTable).focus()
+        self._focus_workspace()
 
     def action_refresh(self) -> None:
         self._load_and_render()
@@ -749,6 +893,15 @@ class ProjectTasksScreen(Screen):
         self.filter_index = (self.filter_index + 1) % len(FILTERS)
         self._load_and_render()
         self._set_status(f"Filter: {FILTERS[self.filter_index]}")
+
+    def action_search_tasks(self) -> None:
+        self.app.push_screen(TaskSearchScreen(self.task_query), self._apply_task_search)
+
+    def _apply_task_search(self, value: str | None) -> None:
+        if value is not None:
+            self.task_query = value
+            self._load_and_render()
+            self._set_status("Tasks filtered" if value else "Text filter cleared")
 
     def action_clear_events(self) -> None:
         self.query_one("#events_feed", RichLog).clear()
@@ -805,6 +958,8 @@ class ProjectTasksScreen(Screen):
             return
         self.run_lock = lock
 
+        self.add_class("show-logs")
+        self.query_one("#events_feed", RichLog).can_focus = True
         self.runner_active = True
         self.running_task_id = task_id
         self.run_control = runner.RunControl()
@@ -832,7 +987,35 @@ class ProjectTasksScreen(Screen):
             "Run active; stop it and wait before changing projects" if self.runner_active else None
         )
 
+    def action_task_runs(self) -> None:
+        task = self._selected_task()
+        if not task:
+            self._set_status("No task selected")
+            return
+        cast("TasksUI", self.app).open_project_section(self, "Runs", task["id"])
+
+    def action_project_integrations(self) -> None:
+        cast("TasksUI", self.app).open_project_section(self, "Integrations")
+
+    def action_toggle_logs(self) -> None:
+        self.toggle_class("show-logs")
+        self.query_one("#events_feed", RichLog).can_focus = self.has_class("show-logs")
+        if self.has_class("show-logs"):
+            self.query_one("#events_feed", RichLog).focus()
+            self._set_status("This screen’s event feed · no archived log opened · Esc closes")
+        else:
+            self._focus_workspace()
+            self._set_status("Overview")
+
     def action_back(self) -> None:
+        if self.runner_active:
+            cast("TasksUI", self.app).navigate_back()
+            return
+        if self.has_class("show-logs") or self.has_class("full-overview"):
+            self.remove_class("show-logs" if self.has_class("show-logs") else "full-overview")
+            self.query_one("#events_feed", RichLog).can_focus = False
+            self._focus_workspace()
+            return
         cast("TasksUI", self.app).navigate_back()
 
     def action_quit(self) -> None:
@@ -1164,18 +1347,23 @@ class ProjectTasksScreen(Screen):
                 t for t in self.tasks if str(t.get("status", "todo")) == status_filter
             ]
 
+        query = self.task_query.casefold()
+        if query:
+            self.visible_tasks = [
+                task
+                for task in self.visible_tasks
+                if any(query in str(task.get(key, "")).casefold() for key in ("id", "title"))
+            ]
+
         table.clear()
+        self._marked_task_index = None
         for task in self.visible_tasks:
             try:
-                agents_text = fmt_agents(task, self.context)
+                fmt_agents(task, self.context)
             except (OSError, ValueError, RuntimeError) as exc:
-                agents_text = "configuration unavailable"
                 self.configuration_error = f"Configuration error: {exc}"
             table.add_row(
-                Text(str(task.get("id", "-"))),
-                Text(str(task.get("status", "todo"))),
-                Text(agents_text),
-                Text(str(task.get("last_run_log", "-"))),
+                self._task_cell(task), height=4 if self.has_class("roomy-workspace") else 2
             )
 
         if self.visible_tasks:
@@ -1188,26 +1376,80 @@ class ProjectTasksScreen(Screen):
             table.move_cursor(row=idx, column=0)
             if idx == old_index:
                 table.scroll_to(y=old_scroll, animate=False)
-            self.selected_index = idx
-            self._render_details(self.visible_tasks[idx])
+            self._select_row(idx)
         else:
             self.selected_index = None
-            self.query_one("#details", Static).update(
+            self.query_one(WorkspaceDetails).show_message(
                 escape(self.read_error or "No tasks in current filter")
             )
 
-        profile_keys = "" if self.context.legacy else " | w project profile, p task profile"
-        self.query_one("#toolbar", Static).update(
-            f"[b]{escape(self.context.project_id)}[/b] | filter: [cyan]{status_filter}[/cyan] "
-            f"| total: {len(self.tasks)} | shown: {len(self.visible_tasks)} | keys: e edit task, g config, r run, s stop{profile_keys}"
+        label = f"/ {_workspace_label(self.task_query)}" if query else "/ Filter tasks"
+        self.query_one("#task_count", Static).update(
+            f"[b]TASKS[/b]  {len(self.visible_tasks)} / {len(self.tasks)} · f {status_filter}"
         )
+        self.query_one("#task_filter_hint", Static).update(f"[{COLOR_FOCUS}]{escape(label)}[/]")
+        self._render_workspace_keys()
+
+    def _render_workspace_keys(self) -> None:
+        theme = self.app.current_theme
+        key = f"[bold {theme.primary}]"
+        if self.has_class("compact"):
+            keys = f"{key}↑↓[/] Select  {key}Enter[/] Open  {key}Esc[/] Back"
+            if not self.context.legacy:
+                keys += f"  {key}h[/] History"
+        else:
+            keys = (
+                f"{key}Tab[/] Switch pane  {key}↑↓[/] Select  {key}Enter[/] Open  "
+                f"{key}Esc[/] Back  {key}?[/] Help"
+            )
+            if not self.context.legacy:
+                keys += f"  {key}h[/] History  {key}i[/] Settings"
+        self.query_one("#toolbar", Static).update(keys)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         self._select_row(event.cursor_row)
+        if self._selected_task() is not None:
+            if not self.runner_active:
+                self.remove_class("show-logs")
+                self.query_one("#events_feed", RichLog).can_focus = False
+            self.add_class("full-overview")
+            self.query_one("#details_panel", VerticalScroll).focus()
+
+    def _task_cell(self, task: dict[str, Any], *, selected: bool = False) -> Text:
+        task_id = _workspace_label(task.get("id", "-"))
+        status = _workspace_label(task.get("status", "unknown"))
+        title = _workspace_label(task.get("title") or task_id)
+        cell = Text(overflow="ellipsis", no_wrap=True)
+        if self.has_class("roomy-workspace"):
+            glyph = {"done": "+", "failed": "×", "running": "!", "blocked": "!"}.get(status, "·")
+            theme = self.app.current_theme
+            cell.append("  " + task_id, style=f"bold {theme.primary}")
+            cell.append("\n" + ("› " if selected else "  ") + title)
+            cell.append(f"\n  {glyph} {status.upper()}", style=f"bold {status_color(status)}")
+            if not selected:
+                cell.append("\n  " + "─" * 24, style=theme.variables["plum-divider"])
+            return cell
+        cell.append("› " if selected else "  ", style=f"bold {COLOR_FOCUS}")
+        cell.append(status.upper(), style=f"bold {status_color(status)}")
+        cell.append(" · " + task_id, style=COLOR_FOCUS)
+        cell.append("\n  " + title)
+        return cell
 
     def _select_row(self, row_index: int) -> None:
         if row_index < 0 or row_index >= len(self.visible_tasks):
             return
+        previous = self._marked_task_index
+        table = self.query_one("#tasks_table", DataTable)
+        if previous != row_index:
+            if previous is not None and 0 <= previous < len(self.visible_tasks):
+                table.update_cell_at(
+                    Coordinate(previous, 0), self._task_cell(self.visible_tasks[previous])
+                )
+            table.update_cell_at(
+                Coordinate(row_index, 0),
+                self._task_cell(self.visible_tasks[row_index], selected=True),
+            )
+            self._marked_task_index = row_index
         self.selected_index = row_index
         self._render_details(self.visible_tasks[row_index])
 
@@ -1219,8 +1461,7 @@ class ProjectTasksScreen(Screen):
         row_index = event.coordinate.row
         if row_index < 0 or row_index >= len(self.visible_tasks):
             return
-        self.selected_index = row_index
-        self._render_details(self.visible_tasks[row_index])
+        self._select_row(row_index)
 
     def _selected_task(self) -> dict[str, Any] | None:
         table = self.query_one("#tasks_table", DataTable)
@@ -1234,7 +1475,7 @@ class ProjectTasksScreen(Screen):
         return self.visible_tasks[self.selected_index]
 
     def _render_details(self, task: dict[str, Any]) -> None:
-        raw_status = str(task.get("status", "todo"))
+        raw_status = _workspace_label(task.get("status", "unknown"))
         st_color = status_color(raw_status)
 
         outputs = task.get("outputs", {})
@@ -1242,13 +1483,13 @@ class ProjectTasksScreen(Screen):
         if isinstance(outputs, dict) and outputs:
             for key, value in outputs.items():
                 outputs_lines.append(
-                    f"[#6dd3ff]{escape(str(key))}[/#6dd3ff]: [#b8f7a4]{escape(str(value))}[/#b8f7a4]"
+                    f"[{COLOR_INFO}]{escape(str(key))}[/{COLOR_INFO}]: [{COLOR_SUCCESS}]{escape(str(value))}[/{COLOR_SUCCESS}]"
                 )
         else:
             outputs_lines.append("[dim]-[/dim]")
 
         agents_lines: list[str] = []
-        profile_summary = ""
+        profile_summary = "Legacy workflow configuration\n"
         agents_heading = "AGENTS"
         try:
             step_configs = self.context.steps(task)
@@ -1256,8 +1497,9 @@ class ProjectTasksScreen(Screen):
                 profile = profiles.describe_profile(self.context, task)
                 chain = " → ".join(step["id"] for step in profile["steps"])
                 profile_summary = escape(
+                    f"Effective: {profile['name']} ({profile['source']})\n"
                     f"Project: {profile['project_default'] or 'legacy'} · Override: {profile['task_override'] or 'inherit'}\n"
-                    f"Effective: {profile['name']} ({profile['source']}) · {chain}\n"
+                    f"{chain}\n"
                 )
                 if profile["name"] != "legacy":
                     agents_heading = "CONFIGURED TEMPLATES (offline fixture only)"
@@ -1289,9 +1531,9 @@ class ProjectTasksScreen(Screen):
                     "" if run_steps is None or key in run_step_set else " [dim](skipped)[/dim]"
                 )
                 agents_lines.append(
-                    f"[#6dd3ff]{escape(step['label'])}[/#6dd3ff] "
+                    f"[{COLOR_INFO}]{escape(step['label'])}[/{COLOR_INFO}] "
                     f"[dim]({escape(key)})[/dim]: "
-                    f"[#ffcc8a]{escape(name)} / {escape(snapshot.native_binding)}[/#ffcc8a]"
+                    f"[{COLOR_WARNING}]{escape(name)} / {escape(snapshot.native_binding)}[/{COLOR_WARNING}]"
                     f"\n[dim]{escape(snapshot.role)} · {escape(availability)} · "
                     f"model {escape(model_detail)}, observed unknown[/dim]{active_marker}"
                 )
@@ -1299,17 +1541,48 @@ class ProjectTasksScreen(Screen):
             self.configuration_error = f"Configuration error: {exc}"
             agents_lines.append(f"[red]{escape(str(exc))}[/red]")
 
-        text = (
-            f"[#8ec5ff][b]ID[/b][/#8ec5ff]: [white]{escape(str(task.get('id', '-')))}[/white]\n"
-            f"[#8ec5ff][b]STATUS[/b][/#8ec5ff]: [{st_color}]{escape(raw_status)}[/{st_color}]\n"
-            f"[#8ec5ff][b]TASK FILE[/b][/#8ec5ff]: [#d7e4f2]{escape(str(task.get('task_file', '-')))}[/#d7e4f2]\n"
-            f"{profile_summary}"
-            f"\n[#8ec5ff][b]{agents_heading}[/b][/#8ec5ff]:\n" + "\n".join(agents_lines) + "\n\n"
-            f"[#8ec5ff][b]SESSION[/b][/#8ec5ff]: [#e3c8ff]{escape(str(task.get('session_id', '-')))}[/#e3c8ff]\n"
-            f"[#8ec5ff][b]LAST LOG[/b][/#8ec5ff]: [#ffdca8]{escape(str(task.get('last_run_log', '-')))}[/#ffdca8]\n"
-            "\n[#8ec5ff][b]OUTPUTS[/b][/#8ec5ff]:\n" + "\n".join(outputs_lines)
+        attempt = "Not recorded"
+        result = "No verified result shown here; see History for scoped evidence."
+        try:
+            records = validated_runner_records(self.context, [task])
+            if records:
+                task_id, entry = records[-1]
+                binding = (
+                    read_valid_identity(self.context)
+                    if "run_snapshot" in entry or "platform_run_ref" in entry
+                    else None
+                )
+                _validate_attempt(task_id, entry, binding)
+                phase = entry["phase"]
+                recorded = entry.get("outcome") if phase == "terminal" else phase
+                attempt = escape(
+                    f"{_workspace_label(entry['ref']['attempt_id'])} · recorded {recorded}"
+                )
+        except (
+            OSError,
+            ValueError,
+            RuntimeError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            IdentityConflict,
+        ):
+            attempt = "Unavailable: invalid or mismatched native history."
+        heading = escape(_workspace_label(task.get("title") or task.get("id", "Unknown task")))
+        task_id = escape(_workspace_label(task.get("id", "-")))
+        self.query_one(WorkspaceDetails).set_sections(
+            f"[bold {COLOR_FOCUS}]{task_id} / TASK DETAIL[/]\n"
+            f"[bold]{heading}[/bold]  [{st_color}]Queue: {escape(raw_status.upper())}[/]",
+            f"[bold {COLOR_MUTED}]WORKFLOW[/]\n{profile_summary}",
+            f"[bold {COLOR_MUTED}]LATEST RECORDED ATTEMPT[/]\n{attempt}\n"
+            f"[{COLOR_DIM}]Live state and usage not checked.[/]",
+            f"[bold {COLOR_MUTED}]RESULT[/]\n{result}",
+            f"[bold {COLOR_MUTED}]{agents_heading}[/]\n" + "\n".join(agents_lines),
+            f"[{COLOR_MUTED}]Task file:[/] {escape(str(task.get('task_file', '-')))}\n"
+            f"[{COLOR_MUTED}]Session:[/] {escape(str(task.get('session_id', '-')))}\n"
+            f"[{COLOR_MUTED}]Last log reference:[/] {escape(str(task.get('last_run_log', '-')))}",
+            f"[bold {COLOR_MUTED}]OUTPUT REFERENCES[/]\n" + "\n".join(outputs_lines),
         )
-        self.query_one("#details", Static).update(text)
 
     def _set_status(self, msg: str) -> None:
         prefix = self.read_error or self.configuration_error or self.selection_notice
@@ -1331,7 +1604,12 @@ class TasksUI(App[None]):
     BINDINGS = [("escape", "back", "Back"), ("q", "quit", "Quit"), ("?", "help", "Help")]
 
     def __init__(self, context: RuntimeContext | None = None, *, menu: bool = False) -> None:
-        super().__init__()
+        # Setting native ANSI here makes Textual use its actual NoColor filter,
+        # not RGB monochrome, when an operator requests NO_COLOR.
+        super().__init__(ansi_color=True if "NO_COLOR" in os.environ else None)
+        theme = theme_for_terminal(self.console.color_system, no_color=self.no_color)
+        self.register_theme(theme)
+        self.theme = theme.name
         if context is None and not menu:
             from flowforge_config import legacy_context
 
@@ -1339,14 +1617,14 @@ class TasksUI(App[None]):
         self._screen_serial = 0
         self.initial_context = context
         self.task_screens: dict[ProjectScope, ProjectTasksScreen] = {}
-        self.main_menu = MainMenuScreen(self.open_projects)
-        self.projects_screen = ProjectsScreen(self.open_project)
+        self.sections: dict[tuple[ProjectScope | None, str, str | None], SectionScreen] = {}
+        self.projects_screen = ProjectsScreen(self.open_project, self.open_attention)
 
     def on_mount(self) -> None:
-        self.install_screen(self.main_menu, "main-menu")
         self.install_screen(self.projects_screen, "projects")
-        self.push_screen(self.main_menu)
-        if self.initial_context is not None:
+        if self.initial_context is None:
+            self.open_projects()
+        else:
             self.open_project(self.initial_context)
 
     def _navigation_blocked(self) -> bool:
@@ -1356,6 +1634,66 @@ class TasksUI(App[None]):
                 screen._set_status(reason)
                 return True
         return False
+
+    def _show_section(
+        self, key: tuple[ProjectScope | None, str, str | None], section: SectionScreen
+    ) -> None:
+        screen = self.sections.get(key)
+        if screen is None:
+            if len(self.sections) >= 12:
+                discard = next(
+                    (
+                        (key, cached)
+                        for key, cached in self.sections.items()
+                        if not cached.read_pending
+                    ),
+                    None,
+                )
+                if discard is None:
+                    if isinstance(self.screen, ProjectTasksScreen):
+                        self.screen._set_status("Local reads still pending; try again shortly")
+                    return
+                old_key, old = discard
+                del self.sections[old_key]
+                self.uninstall_screen(old)
+                if old.is_mounted:
+                    old.remove()
+            self.sections[key] = screen = section
+            self._screen_serial += 1
+            self.install_screen(screen, f"section-{self._screen_serial}")
+        mounted = screen.is_mounted
+        self.push_screen(screen)
+        if mounted:
+            screen.action_refresh()
+
+    def open_attention(self) -> None:
+        if self.screen is self.projects_screen and not self._navigation_blocked():
+            self._show_section(
+                (None, "Attention", None), SectionScreen("Attention", load_attention)
+            )
+
+    def open_project_section(
+        self, screen: ProjectTasksScreen, section: str, task_id: str | None = None
+    ) -> None:
+        if self.screen is not screen or self._navigation_blocked():
+            return
+        context = screen.context
+        if context.legacy:
+            screen._set_status("Open a registered project to use this view")
+            return
+        if screen.read_error and section == "Runs":
+            screen._set_status("Task queue unavailable")
+            return
+        title = "Task runs" if section == "Runs" else "Settings and integrations"
+        scope = project_scope(context)
+        self._show_section(
+            (scope, section, task_id),
+            SectionScreen(
+                title,
+                lambda: load_project_section(section, context, task_id),
+                location=f"{context.project_id} / ",
+            ),
+        )
 
     def open_projects(self) -> None:
         if self._navigation_blocked() or isinstance(self.screen, ModalScreen):
@@ -1404,13 +1742,14 @@ class TasksUI(App[None]):
         if isinstance(self.screen, ProjectTasksScreen):
             self.projects_screen.select_project(self.screen.context.config_file)
             self.pop_screen()
-            if self.screen is self.main_menu:
-                self.open_projects()
-            else:
-                self.sub_title = "Projects"
-        elif self.screen is self.projects_screen:
+            was_projects = self.screen is self.projects_screen
+            self.open_projects()
+            if was_projects:
+                self.projects_screen.refresh_attention()
+        elif isinstance(self.screen, SectionScreen):
             self.pop_screen()
-            self.sub_title = "Main menu"
+        elif self.screen is self.projects_screen:
+            self.projects_screen.cancel_open()
 
     async def action_back(self) -> None:
         self.navigate_back()

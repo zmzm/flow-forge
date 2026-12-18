@@ -140,7 +140,7 @@ def read_registration_views(root: Path | None = None) -> tuple[RegistrationView,
         name = project["id"]
         try:
             context = config.resolve_context(name, root=config_root)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, TypeError, RuntimeError) as error:
             views.append(
                 RegistrationView(
                     name,

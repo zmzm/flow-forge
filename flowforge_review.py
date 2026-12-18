@@ -51,11 +51,15 @@ def _criteria(path: Path) -> Record:
     return value
 
 
-def _target(context: RuntimeContext, task_id: str) -> tuple[Record, Record]:
+def _target(
+    context: RuntimeContext, task_id: str, *, expected_row: Record | None = None
+) -> tuple[Record, Record]:
     binding = read_valid_identity(context)
     if binding is None:
         raise ValueError("Review requires a registered project identity")
     row = _task_row(context, task_id)
+    if expected_row is not None and row != expected_row:
+        raise ValueError("Task changed after snapshot validation")
     if (
         row.get("status") == "running"
         or row.get("source_changed")
@@ -327,7 +331,9 @@ def _count(row: Record, revision: int) -> int:
     )
 
 
-def review_status(context: RuntimeContext, task_id: str) -> Record:
+def review_status(
+    context: RuntimeContext, task_id: str, *, expected_row: Record | None = None
+) -> Record:
     _, data = _store(context, task_id)
     row = _task_row(context, task_id)
     count = _count(row, task_revision(row))
@@ -338,7 +344,7 @@ def review_status(context: RuntimeContext, task_id: str) -> Record:
         "action": "review",
     }
     try:
-        target, entry = _target(context, task_id)
+        target, entry = _target(context, task_id, expected_row=expected_row)
         result["target"] = target
         if not data["reviews"]:
             return result

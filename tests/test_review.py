@@ -13,6 +13,7 @@ import flowforge_review as review
 from flowforge_cli import main
 from flowforge_execution import Execution
 from flowforge_run_workspace import IsolatedRunSpec
+from flowforge_sections import load_section
 from flowforge_storage import atomic_json
 from tests import test_run_isolation as isolation
 
@@ -60,10 +61,15 @@ class ReviewTests(unittest.TestCase):
         self.assertNotEqual(result["reviewer_run"], result["target"]["run"])
         self.assertEqual(self.start(result["review_id"]), result)
         self.assertEqual(self.status()["action"], "decide")
+        pending = load_section("Approvals").items
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0].status, "Decision pending")
+        self.assertIn("Verified isolated result bundle", load_section("Runs").items[0].details)
         with self.assertRaises(ValueError):
             review.decide(*self.args, result["decision_id"], "reject")
         review.decide(*self.args, result["decision_id"], "accept")
         self.assertEqual(self.status()["state"], "done")
+        self.assertFalse(load_section("Approvals").items)
         self.assertEqual(original, self.context.tasks_file.read_bytes())
         self.rules(True)
         self.assertNotEqual(self.status()["state"], "done")

@@ -30,6 +30,7 @@ if Input is not None:
     from textual.widgets import DataTable, RichLog, Static, TextArea
 
     import flowforge_navigation_ui as navigation_ui
+    import flowforge_sections as sections
     import flowforge_ui as ui
 
 
@@ -396,9 +397,8 @@ class ProjectNavigationUITests(ProjectCase, unittest.IsolatedAsyncioTestCase):
         app = ui.TasksUI(menu=True)
         with mock.patch.object(ui.Execution, "open", side_effect=AssertionError("navigation ran")):
             async with app.run_test(size=(80, 24)) as pilot:
-                self.assertIsInstance(app.screen, navigation_ui.MainMenuScreen)
-                await pilot.press("enter")
                 projects = await self.loaded(pilot)
+                self.assertIs(app.screen, projects)
                 await pilot.press("enter")
                 await pilot.pause()
                 a = app.screen
@@ -426,19 +426,171 @@ class ProjectNavigationUITests(ProjectCase, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(a.selected_index, 0)
                 self.assertTrue(a.query_one("#events_feed", RichLog).lines)
                 await pilot.press("escape", "escape")
-                self.assertIsInstance(app.screen, navigation_ui.MainMenuScreen)
+                self.assertIs(app.screen, projects)
         self.assertEqual({p: p.read_bytes() for p in before}, before)
+
+    async def section_loaded(self, pilot):
+        for _ in range(100):
+            await pilot.pause(0.02)
+            screen = pilot.app.screen
+            if isinstance(screen, navigation_ui.SectionScreen) and not screen.loading:
+                return screen
+        self.fail("Section did not finish loading")
+
+    async def test_keyboard_project_views_are_scoped_and_preserve_task_selection(self):
+        other = self.two_projects()
+        row = pr.read_tasks_jsonl(other.tasks_file)[0]
+        before = {p: p.read_bytes() for p in (self.context.tasks_file, other.tasks_file)}
+        app = ui.TasksUI(menu=True)
+        load = ui.load_project_section
+        with mock.patch.object(ui, "load_project_section", wraps=load) as loader:
+            with mock.patch.object(
+                ui.Execution, "open", side_effect=AssertionError("navigation ran")
+            ):
+                async with app.run_test(size=(80, 24)) as pilot:
+                    projects = await self.loaded(pilot)
+                    self.assertFalse(projects.query_one("#projects_attention", Static).display)
+                    await pilot.press("down", "enter")
+                    await pilot.pause(0.1)
+                    tasks = app.screen
+                    self.assertEqual(tasks.context.workspace, other.workspace)
+                    await pilot.press("h")
+                    runs = await self.section_loaded(pilot)
+                    self.assertIn("No native attempts for this task", runs.snapshot.message)
+                    loader.assert_called_once_with("Runs", tasks.context, row["id"])
+                    await pilot.press("escape", "i")
+                    settings = await self.section_loaded(pilot)
+                    self.assertEqual(settings.snapshot.items[0].project, "two")
+                    self.assertIn(str(other.tasks_file), settings.snapshot.items[0].details)
+                    self.assertNotIn(
+                        str(self.context.tasks_file), settings.snapshot.items[0].details
+                    )
+                    await pilot.resize_terminal(48, 12)
+                    self.assertIn(
+                        "Resize", str(settings.query_one("#section_heading", Static).render())
+                    )
+                    await pilot.press("enter")
+                    self.assertIsInstance(app.screen, navigation_ui.SectionDetails)
+                    await pilot.press("escape", "escape")
+                    self.assertIs(app.screen, tasks)
+                    self.assertEqual(tasks._selected_task()["id"], row["id"])
+                    await pilot.press("escape")
+                    self.assertIs(app.screen, projects)
+                    self.assertEqual(projects.query_one(DataTable).cursor_row, 1)
+        self.assertEqual({p: p.read_bytes() for p in before}, before)
+
+    async def test_home_attention_opens_only_its_compact_snapshot(self):
+        self.two_projects()
+        row = sections.Item(
+            ("one", None, "task", "attempt"), "one", "task", "active", "Recorded phase: active"
+        )
+        summary = sections.Section((row,), "Not live")
+        app = ui.TasksUI(menu=True)
+        with (
+            mock.patch.object(navigation_ui, "load_attention", return_value=summary),
+            mock.patch.object(ui, "load_attention", return_value=summary),
+        ):
+            async with app.run_test(size=(80, 24)) as pilot:
+                projects = await self.loaded(pilot)
+                await pilot.pause(0.1)
+                badge = projects.query_one("#projects_attention", Static)
+                self.assertIn("1 active records", str(badge.render()))
+                await pilot.press("down", "a")
+                attention = await self.section_loaded(pilot)
+                self.assertEqual(attention.snapshot.items, (row,))
+                await pilot.press("enter")
+                self.assertIsInstance(app.screen, navigation_ui.SectionDetails)
+                await pilot.press("escape", "escape")
+                self.assertIs(app.screen, projects)
+                self.assertEqual(projects.query_one(DataTable).cursor_row, 1)
+
+    async def test_section_applies_first_read_while_help_covers_it(self):
+        self.two_projects()
+        begin, release = threading.Event(), threading.Event()
+        load = ui.load_project_section
+
+        def delayed(*args):
+            begin.set()
+            release.wait(5)
+            return load(*args)
+
+        app = ui.TasksUI(self.context)
+        async with app.run_test(size=(80, 24)) as pilot:
+            with mock.patch.object(ui, "load_project_section", side_effect=delayed) as loader:
+                try:
+                    await pilot.press("i", "?")
+                    section = next(iter(app.sections.values()))
+                    self.assertTrue(begin.is_set())
+                    self.assertIsInstance(app.screen, navigation_ui.NavigationHelp)
+                    release.set()
+                    for _ in range(100):
+                        if not section.loading:
+                            break
+                        await pilot.pause(0.02)
+                    self.assertFalse(section.loading)
+                    await pilot.press("escape")
+                    self.assertEqual(len(section.snapshot.items), 2)
+                    loader.assert_called_once_with("Integrations", self.context, None)
+                finally:
+                    release.set()
+
+    async def test_section_timeout_shows_error_without_duplicate_reads_then_allows_retry(self):
+        self.two_projects()
+        begin, release = threading.Event(), threading.Event()
+        load = ui.load_project_section
+
+        def delayed(*args):
+            begin.set()
+            release.wait(5)
+            return load(*args)
+
+        app = ui.TasksUI(self.context)
+        async with app.run_test(size=(80, 24)) as pilot:
+            with (
+                mock.patch.object(navigation_ui, "SECTION_READ_TIMEOUT", 0.1),
+                mock.patch.object(ui, "load_project_section", side_effect=delayed) as loader,
+            ):
+                try:
+                    await pilot.press("h")
+                    runs = await self.section_loaded(pilot)
+                    self.assertTrue(begin.is_set())
+                    status = runs.query_one("#section_status", Static)
+                    self.assertIn("timed out", str(status.render()))
+                    await pilot.press("u", "u")
+                    self.assertIn("still pending", str(status.render()))
+                    self.assertEqual(loader.call_count, 1)
+                    release.set()
+                    for _ in range(100):
+                        if not runs._read_pending:
+                            break
+                        await pilot.pause(0.02)
+                    self.assertFalse(runs._read_pending)
+                    self.assertEqual(runs.snapshot.items, ())
+                finally:
+                    release.set()
+            self.context.tasks_file.unlink()
+            await pilot.press("u")
+            await self.section_loaded(pilot)
+            self.assertIn("queue is missing", runs.snapshot.message)
+
+    async def test_scoped_run_view_reports_permission_denied_without_leaking_path(self):
+        self.two_projects()
+        async with ui.TasksUI(self.context).run_test(size=(80, 24)) as pilot:
+            table = pilot.app.screen
+            with mock.patch.object(
+                sections, "read_tasks_jsonl", side_effect=PermissionError("private-path")
+            ):
+                await pilot.press("h")
+                runs = await self.section_loaded(pilot)
+                self.assertIn("Read access denied", runs.snapshot.message)
+                self.assertNotIn("private-path", runs.snapshot.message)
+                await pilot.press("escape")
+                self.assertIs(pilot.app.screen, table)
 
     async def test_errors_empty_help_small_terminal_and_unavailable_sections(self):
         (self.root / "projects" / "one.json").write_text("bad config")
         app = ui.TasksUI(menu=True)
         async with app.run_test(size=(60, 18)) as pilot:
-            await pilot.press("down", "enter")
-            self.assertIsInstance(app.screen, navigation_ui.MainMenuScreen)
-            self.assertIn(
-                "unavailable", str(app.screen.query_one("#menu_status", Static).render()).lower()
-            )
-            await pilot.press("up", "enter")
             projects = await self.loaded(pilot)
             self.assertEqual(projects.query_one(DataTable).row_count, 1)
             await pilot.press("enter")
@@ -453,18 +605,15 @@ class ProjectNavigationUITests(ProjectCase, unittest.IsolatedAsyncioTestCase):
             await pilot.press("u")
             projects = await self.loaded(pilot)
             self.assertEqual(projects.query_one(DataTable).row_count, 0)
-            self.assertIn(
-                "project add", str(projects.query_one("#project_details", Static).render())
-            )
+            self.assertFalse(projects.query_one(DataTable).display)
+            self.assertTrue(projects.query_one("#projects-welcome").display)
             await pilot.resize_terminal(80, 24)
-            self.assertGreater(projects.query_one("#project_details", Static).region.height, 0)
-            self.assertGreater(projects.query_one("#projects_status", Static).region.height, 0)
+            self.assertGreater(projects.query_one("#projects-add-first").region.height, 0)
 
     async def test_open_revalidates_removed_project(self):
         self.two_projects()
         app = ui.TasksUI(menu=True)
         async with app.run_test() as pilot:
-            await pilot.press("enter")
             projects = await self.loaded(pilot)
             self.context.config_file.unlink()
             await pilot.press("enter")
@@ -500,7 +649,6 @@ class ProjectNavigationUITests(ProjectCase, unittest.IsolatedAsyncioTestCase):
         app = ui.TasksUI(menu=True)
         with mock.patch.object(navigation_ui, "load_project_overview", side_effect=delayed):
             async with app.run_test() as pilot:
-                await pilot.press("enter")
                 await pilot.pause(0.05)
                 projects = app.screen
                 self.assertTrue(started.is_set())
@@ -577,7 +725,6 @@ class ProjectNavigationUITests(ProjectCase, unittest.IsolatedAsyncioTestCase):
         other = self.two_projects()
         app = ui.TasksUI(menu=True)
         async with app.run_test() as pilot:
-            await pilot.press("enter")
             await self.loaded(pilot)
             await pilot.press("down", "enter")
             await pilot.pause(0.1)
@@ -598,7 +745,6 @@ class ProjectNavigationUITests(ProjectCase, unittest.IsolatedAsyncioTestCase):
         other = self.two_projects()
         app = ui.TasksUI(menu=True)
         async with app.run_test() as pilot:
-            await pilot.press("enter")
             await self.loaded(pilot)
             await pilot.press("enter")
             await pilot.pause(0.1)
@@ -644,36 +790,32 @@ class ProjectNavigationUITests(ProjectCase, unittest.IsolatedAsyncioTestCase):
 
         app = ui.TasksUI(menu=True)
         async with app.run_test() as pilot:
-            await pilot.press("enter")
             await self.loaded(pilot)
             with mock.patch.object(navigation_ui, "inspect_project", side_effect=delayed):
                 await pilot.press("enter")
                 await pilot.pause(0.05)
                 self.assertTrue(started.is_set())
                 await pilot.press("escape")
-                self.assertIsInstance(app.screen, navigation_ui.MainMenuScreen)
+                self.assertIs(app.screen, app.projects_screen)
                 release.set()
                 await pilot.pause(0.1)
-                self.assertIsInstance(app.screen, navigation_ui.MainMenuScreen)
-            await pilot.press("enter")
-            await self.loaded(pilot)
+                self.assertIs(app.screen, app.projects_screen)
 
     async def test_same_turn_late_open_cannot_reverse_back(self):
         self.two_projects()
         app = ui.TasksUI(menu=True)
         async with app.run_test() as pilot:
-            await pilot.press("enter")
             projects = await self.loaded(pilot)
+            projects._opening = projects.loading = True
             generation = projects._generation
             app.navigate_back()
             projects._open_checked(generation, self.context, None)
-            self.assertIsInstance(app.screen, navigation_ui.MainMenuScreen)
+            self.assertIs(app.screen, app.projects_screen)
 
     async def test_unknown_home_during_recheck_keeps_projects_available(self):
         self.two_projects()
         app = ui.TasksUI(menu=True)
         async with app.run_test() as pilot:
-            await pilot.press("enter")
             projects = await self.loaded(pilot)
             raw = json.loads(self.context.config_file.read_text())
             raw["workspace"] = "~flowforge-test-account-does-not-exist/repo"
