@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -74,11 +75,17 @@ class SectionDetails(ModalScreen[None]):
     def compose(self) -> ComposeResult:
         with VerticalScroll():
             heading = Text(f"{self.section} / Details", style=f"bold {COLOR_FOCUS}")
-            yield Static(heading.append(" · Esc back\n\n").append(self.details))
+            yield Static(heading.append(" · Esc back"))
+            yield Static(Text(self.details), id="section_detail_body")
         yield Footer()
 
     def on_mount(self) -> None:
         self.query_one(VerticalScroll).focus()
+
+    def set_details(self, details: str) -> None:
+        self.details = details
+        for body in self.query("#section_detail_body").results(Static):
+            body.update(Text(details))
 
     def action_close(self) -> None:
         self.dismiss(None)
@@ -96,16 +103,24 @@ class SectionScreen(Screen):
     """
     BINDINGS = [("u", "refresh", "Refresh/retry")]
 
-    def __init__(self, section: str, load: Callable[[], Section], location: str = "") -> None:
+    def __init__(
+        self,
+        section: str,
+        load: Callable[[], Section],
+        location: str = "",
+        load_detail: Callable[[Item], str] | None = None,
+    ) -> None:
         super().__init__()
         self.section = section
         self.load = load
+        self.load_detail = load_detail
         self.location = location
         self.snapshot = Section((), "")
         self.loading = False
         self._generation = 0
         self._read_timeout: Timer | None = None
         self._read_pending = False
+        self._detail_pending = False
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -144,7 +159,7 @@ class SectionScreen(Screen):
 
     @property
     def read_pending(self) -> bool:
-        return self._read_pending
+        return self._read_pending or self._detail_pending
 
     def action_refresh(self) -> None:
         if self._read_pending:
@@ -228,7 +243,34 @@ class SectionScreen(Screen):
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         item = self._current()
         if item and self.is_active and not self.loading:
-            self.app.push_screen(SectionDetails(self.section, item.details))
+            detail = self.load_detail
+            if detail is None:
+                self.app.push_screen(SectionDetails(self.section, item.details))
+                return
+            if self._detail_pending:
+                self.query_one("#section_status", Static).update(
+                    "Previous result read is pending. Reopen after it finishes."
+                )
+                return
+            panel = SectionDetails("Run result", "Loading selected attempt…")
+            self._detail_pending = True
+            self.app.push_screen(panel)
+            self.run_worker(self._read_result(panel, lambda: detail(item)))
+
+    async def _read_result(self, panel: SectionDetails, read: Callable[[], str]) -> None:
+        # Keep one read per retained History screen even after timeout/dismissal.
+        work = asyncio.create_task(asyncio.to_thread(read))
+        try:
+            done, _ = await asyncio.wait({work}, timeout=SECTION_READ_TIMEOUT)
+            if not done:
+                panel.set_details("Read timed out. Esc and reopen after the local read finishes.")
+            result = await work
+            if done:
+                panel.set_details(result)
+        except Exception:
+            panel.set_details("Result unavailable. Esc and reopen to retry.")
+        finally:
+            self._detail_pending = False
 
 
 class ProjectFilter(Input):

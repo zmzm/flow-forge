@@ -11,10 +11,10 @@ from flowforge_attempts import platform_run_ref, validated_runner_records
 from flowforge_config import RuntimeContext, config_home, state_home
 from flowforge_navigation import ProjectScope, project_scope
 from flowforge_pool_identity import IdentityConflict, RegistrationView, read_registration_views
-from flowforge_pool_models import IdentityBinding
+from flowforge_pool_models import IdentityBinding, TaskRef
 from flowforge_profile_selection import describe_profile
-from flowforge_review import review_status
-from flowforge_run_evidence import verify_result
+from flowforge_review import recorded_review, review_status
+from flowforge_run_evidence import verified_manifest, verify_result
 from flowforge_storage import read_tasks_jsonl, validate_queue
 from flowforge_trello_export import integration_status
 from flowforge_trello_state import State, SyncError
@@ -41,12 +41,21 @@ def _label(value: object) -> str:
 
 
 @dataclass(frozen=True)
+class RunSelection:
+    attempt_id: str
+    request_id: str | None
+    platform_run_id: str | None
+    task_ref: TaskRef | None
+
+
+@dataclass(frozen=True)
 class Item:
     key: tuple[str, ProjectScope | None, str | None, str | None]
     project: str
     subject: str
     status: str
     details: str
+    run: RunSelection | None = None
 
 
 @dataclass(frozen=True)
@@ -122,12 +131,74 @@ def _validate_attempt(task_id: str, entry: Task, binding: IdentityBinding | None
             raise ValueError("Pilot root outside this attempt")
 
 
+def _result_details(context: RuntimeContext, task_id: str, entry: Task) -> str:
+    lines = ["", "", "RUN RESULT", f"Run ID: {_label(entry.get('platform_run_id'))}"]
+    snapshot = entry.get("run_snapshot")
+    manifest = (
+        verified_manifest(entry.get("result_evidence"), snapshot)
+        if snapshot is not None and entry.get("outcome") == "succeeded"
+        else None
+    )
+    if manifest is None or snapshot is None:
+        lines.extend(["No verified result bundle for this attempt.", "Review: unavailable."])
+    else:
+        lines.extend(
+            [
+                "Verified isolated result bundle",
+                f"Result commit: {_label(manifest.get('result_revision'))}",
+                f"Base commit: {_label(manifest.get('base_revision'))}",
+                f"Result SHA-256: {entry['result_evidence']['implementation_fingerprint']}",
+                "Artifacts (verified names, not contents):",
+                *("  " + _label(name) for name in sorted(manifest["artifact_digests"])),
+            ]
+        )
+        for check in manifest.get("checks", []):
+            if not isinstance(check, dict):
+                continue
+            seconds = check.get("duration_sec")
+            duration = (
+                f"{seconds:.2f} s"
+                if isinstance(seconds, (int, float))
+                and not isinstance(seconds, bool)
+                and 0 <= seconds < 1e18
+                else "unknown"
+            )
+            lines.append(
+                f"Check {_label(check.get('step_id'))}: "
+                f"{_label(check.get('outcome'))} · duration: {duration}"
+            )
+        try:
+            target = {
+                "run": snapshot["run"],
+                "request_id": entry["request_id"],
+                "task_revision": snapshot["task_revision"],
+                "fingerprint": entry["result_evidence"]["implementation_fingerprint"],
+                "base": snapshot["base_revision"],
+            }
+            receipt = recorded_review(context, task_id, target)
+            if receipt is None:
+                lines.append("Review: no recorded review for this result.")
+            else:
+                key, verdict = receipt
+                lines.append(f"Recorded review: {verdict} · {key} (not a current approval)")
+        except _READ_ERRORS:
+            lines.append("Review: unavailable for this result.")
+    for step in entry["steps"]:
+        config = step["snapshot"]
+        lines.append(
+            f"Step {_label(step['step_id'])}: {_label(step['phase'])} · "
+            f"{_label(config['runner'])} · configured model: {_label(config['model'])}"
+        )
+    return "\n".join(lines)
+
+
 def _project_items(
     section: str,
     project: RegistrationView,
     *,
     selected_task: str | None = None,
     verify_runs: bool = True,
+    selected_run: RunSelection | None = None,
 ) -> list[Item]:
     context = project.context
     if context is None or project.error_reason or context.project_id != project.registration:
@@ -141,6 +212,7 @@ def _project_items(
         details: str,
         task_id: str | None = None,
         attempt: str | None = None,
+        run: RunSelection | None = None,
     ) -> Item:
         return Item(
             (project.registration, scope, task_id, attempt),
@@ -148,6 +220,7 @@ def _project_items(
             subject,
             status,
             f"Project: {name}\n{details}",
+            run,
         )
 
     if section == "Integrations":
@@ -206,9 +279,21 @@ def _project_items(
         runs = []
         for task_id, entry in reversed(records):
             ref = entry["ref"]
+            selection = RunSelection(
+                ref["attempt_id"],
+                ref["request_id"],
+                entry.get("platform_run_id") or (entry.get("platform_run_ref") or {}).get("run_id"),
+                binding.task_ref(task_id) if binding else None,
+            )
+            if selected_run is not None and selected_run != selection:
+                continue
             snapshot = entry.get("run_snapshot")
             outcome = entry.get("outcome", "unknown")
-            source = "Native queue history; no bundle checked"
+            source = (
+                "Native queue history"
+                if selected_run
+                else "Native queue history; no bundle checked"
+            )
             if verify_runs and snapshot is not None and outcome == "succeeded":
                 if verify_result(entry.get("result_evidence"), snapshot):
                     source = "Verified isolated result bundle"
@@ -225,9 +310,11 @@ def _project_items(
                     f"Task: {_label(task_id)}\nAttempt: {_label(attempt)}\n"
                     f"Recorded phase: {phase} · Outcome: {outcome}\n"
                     f"Last recorded step: {last} · Steps: {len(entry['steps'])}\n"
-                    f"Source: {source}. Live status and usage unknown.",
+                    f"Source: {source}. Live status and usage unknown."
+                    + (_result_details(context, task_id, entry) if selected_run else ""),
                     task_id,
                     attempt,
+                    selection,
                 )
             )
         return runs
@@ -330,7 +417,13 @@ def load_section(section: str, *, verify_runs: bool = True) -> Section:
     )
 
 
-def load_project_section(section: str, context: RuntimeContext, task_id: str | None) -> Section:
+def load_project_section(
+    section: str,
+    context: RuntimeContext,
+    task_id: str | None,
+    *,
+    selected_run: RunSelection | None = None,
+) -> Section:
     try:
         # Match the exact registration and locators, not a local task ID or a display name.
         if context.config_file is None:
@@ -347,7 +440,9 @@ def load_project_section(section: str, context: RuntimeContext, task_id: str | N
         )
         if view is None:
             raise ValueError("Project registration changed")
-        rows = _project_items(section, view, selected_task=task_id)
+        rows = _project_items(
+            section, view, selected_task=task_id, selected_run=selected_run, verify_runs=False
+        )
     except _READ_ERRORS as error:
         if isinstance(error, PermissionError):
             return Section((), "Read access denied for local project files; u retries.")
@@ -358,7 +453,11 @@ def load_project_section(section: str, context: RuntimeContext, task_id: str | N
         tuple(rows),
         "Enter details · u refresh · Esc back · ? help"
         if rows
-        else "No native attempts for this task. Legacy history is not interpreted.",
+        else (
+            "Selected attempt changed or disappeared."
+            if selected_run
+            else "No native attempts for this task. Legacy history is not interpreted."
+        ),
     )
 
 
@@ -378,3 +477,19 @@ def load_attention() -> Section:
     if incomplete:
         status += " Some projects could not be checked."
     return Section(items, status, incomplete=incomplete)
+
+
+def load_run_details(context: RuntimeContext, item: Item) -> str:
+    registration, scope, task_id, attempt_id = item.key
+    if (
+        item.run is None
+        or task_id is None
+        or item.run.attempt_id != attempt_id
+        or scope != project_scope(context)
+        or registration != context.project_id
+    ):
+        return "Selected attempt is unavailable in this project."
+    section = load_project_section("Runs", context, task_id, selected_run=item.run)
+    if len(section.items) != 1:
+        return section.message
+    return section.items[0].details

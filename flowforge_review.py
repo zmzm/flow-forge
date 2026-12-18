@@ -111,12 +111,16 @@ def task_revision(row: Record) -> int:
     return policy.revision
 
 
-def _store(context: RuntimeContext, task_id: str) -> tuple[Path, Record]:
+def _store(
+    context: RuntimeContext, task_id: str, *, canonical_only: bool = False
+) -> tuple[Path, Record]:
     binding = read_valid_identity(context)
     if binding is None:
         raise ValueError("Project identity unavailable")
     task = binding.task_ref(task_id).to_json()
     path = state_home() / "review-v1" / (digest_mapping(task) + ".json")
+    if canonical_only and path.resolve() != path:
+        raise ValueError("Unexpected review store location")
     if path.resolve().is_relative_to(context.workspace):
         raise ValueError("Review authority must be outside the workspace")
     if not path.exists():
@@ -130,6 +134,31 @@ def _store(context: RuntimeContext, task_id: str) -> tuple[Path, Record]:
     ):
         raise ValueError("Invalid review history")
     return path, data
+
+
+def recorded_review(
+    context: RuntimeContext, task_id: str, target: Record
+) -> tuple[str, str] | None:
+    """Historical receipt only; never follow criteria paths or infer acceptance."""
+    _, data = _store(context, task_id, canonical_only=True)
+    for record in reversed(data["reviews"]):
+        if record["target"] != target:
+            continue
+        implementation = RunRef.from_json(target["run"])
+        reviewer = RunRef.from_json(record["reviewer_run"])
+        if reviewer == implementation or reviewer.task != implementation.task:
+            raise ValueError("Mismatched reviewer identity")
+        key = str(UUID(record["review_id"]))
+        verdict = record["verdict"]
+        if key != record["review_id"] or verdict not in {
+            "running",
+            "passed",
+            "changes_requested",
+            "inconclusive",
+        }:
+            raise ValueError("Invalid review receipt")
+        return key, verdict
+    return None
 
 
 def _save(path: Path, data: Record) -> None:

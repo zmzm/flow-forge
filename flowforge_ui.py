@@ -44,7 +44,12 @@ from flowforge_navigation_ui import NavigationHelp, ProjectsScreen, SectionScree
 from flowforge_pool_identity import IdentityConflict, read_valid_identity
 from flowforge_runner_config import resolve_step
 from flowforge_runners import RunnerReport, get_runner
-from flowforge_sections import _validate_attempt, load_attention, load_project_section
+from flowforge_sections import (
+    _validate_attempt,
+    load_attention,
+    load_project_section,
+    load_run_details,
+)
 from flowforge_theme import (
     COLOR_DIM,
     COLOR_ERROR,
@@ -1692,6 +1697,9 @@ class TasksUI(App[None]):
                 title,
                 lambda: load_project_section(section, context, task_id),
                 location=f"{context.project_id} / ",
+                load_detail=(lambda item: load_run_details(context, item))
+                if section == "Runs"
+                else None,
             ),
         )
 

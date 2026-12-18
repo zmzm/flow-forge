@@ -132,13 +132,14 @@ def seal_result(
     return {"manifest": str(manifest), "implementation_fingerprint": fingerprint}
 
 
-def verify_result(evidence: object, snapshot: Mapping[str, Any]) -> bool:
+def verified_manifest(evidence: object, snapshot: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Read and verify once; expose the same manifest whose artifacts were checked."""
     try:
         if not isinstance(evidence, dict):
-            return False
+            return None
         path = Path(snapshot["run_root"]) / "bundle" / "manifest.json"
         if evidence["manifest"] != str(path) or path.parent.resolve() != path.parent:
-            return False
+            return None
         manifest = json.loads(read_regular(path))
         fingerprint = manifest.pop("implementation_fingerprint")
         if (
@@ -149,18 +150,22 @@ def verify_result(evidence: object, snapshot: Mapping[str, Any]) -> bool:
             or manifest["run"] != snapshot["run"]
             or manifest["attempt_id"] != snapshot["attempt_id"]
         ):
-            return False
+            return None
         files = manifest["artifact_digests"]
         if files["result.patch"] != manifest["diff_digest"]:
-            return False
+            return None
         total = 0
         for name, digest in files.items():
             if name in {"", ".", "..", "manifest.json"} or Path(name).name != name:
-                return False
+                return None
             data = read_regular(path.parent / name)
             total += len(data)
             if total > MAX_BUNDLE_BYTES or hashlib.sha256(data).hexdigest() != digest:
-                return False
-        return True
+                return None
+        return manifest
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
-        return False
+        return None
+
+
+def verify_result(evidence: object, snapshot: Mapping[str, Any]) -> bool:
+    return verified_manifest(evidence, snapshot) is not None
