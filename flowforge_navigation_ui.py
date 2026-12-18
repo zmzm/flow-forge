@@ -24,7 +24,7 @@ from flowforge_navigation import (
     inspect_project,
     load_project_overview,
 )
-from flowforge_sections import Item, Section, load_attention
+from flowforge_sections import AcceptOffer, Item, Section, load_attention
 from flowforge_theme import COLOR_ERROR, COLOR_FOCUS, COLOR_INFO, COLOR_SUCCESS, COLOR_WARNING
 
 SECTION_READ_TIMEOUT = 10.0
@@ -46,7 +46,7 @@ class NavigationHelp(ModalScreen[None]):
                 "Projects: / filter · u refresh/retry · d project paths and queue details.\n"
                 "Projects: a opens recorded attention items when shown.\n"
                 "Task views: h recorded runs · l live feed, then a saved log · i settings.\n"
-                "Task runs: l opens the selected attempt’s saved log.\n"
+                "Task runs: l saved log · a check acceptance for the selected run.\n"
                 "Project tasks: f filter · u refresh · e edit · g workflow · r run · s stop\n"
                 "Profiles: w project default · p task override · Enter save · Esc cancel\n\n"
                 "Opening a screen never starts work.\n"
@@ -92,22 +92,72 @@ class SectionDetails(ModalScreen[None]):
         self.dismiss(None)
 
 
+class AcceptPanel(SectionDetails):
+    BINDINGS = [
+        Binding("y,Y", "confirm", "Confirm", show=False),
+        Binding("enter", "close", "Cancel", priority=True),
+    ]
+
+    offer: AcceptOffer | None = None
+    sending = False
+    may_dismiss = False
+
+    def action_close(self) -> None:
+        if not self.sending or self.may_dismiss:
+            super().action_close()
+
+    def action_confirm(self) -> None:
+        if not self.is_active or self.sending or self.offer is None:
+            return
+        offer, self.offer = self.offer, None
+        self.sending = True
+        self.set_details("Recording the confirmed decision…")
+        self.set_timer(SECTION_READ_TIMEOUT, self._slow_submit)
+        self.run_worker(self._submit(offer))
+
+    def _slow_submit(self) -> None:
+        if self.sending:
+            self.may_dismiss = True
+            self.set_details(
+                "Decision still pending. Esc leaves without cancelling it. "
+                "Check status before any retry."
+            )
+
+    async def _submit(self, offer: AcceptOffer) -> None:
+        try:
+            await asyncio.to_thread(offer.submit)
+            self.set_details("Accepted this exact result. Esc to go back.")
+        except Exception:
+            self.set_details("Acceptance not confirmed. Reopen to check current status.")
+        finally:
+            self.sending = False
+
+
 class DetailReader:
     """One bounded background read per owner, including after Escape or timeout."""
 
     def __init__(self) -> None:
         self.pending = False
 
-    def open(self, owner: Screen, title: str, read: Callable[[], str]) -> bool:
+    def open(
+        self,
+        owner: Screen,
+        title: str,
+        read: Callable[[], str | AcceptOffer],
+        *,
+        confirm: bool = False,
+    ) -> bool:
         if self.pending:
             return False
         self.pending = True
-        panel = SectionDetails(title, "Loading selected attempt…")
+        panel = (AcceptPanel if confirm else SectionDetails)(title, "Loading selected attempt…")
         owner.app.push_screen(panel)
         owner.run_worker(self._read_result(panel, read))
         return True
 
-    async def _read_result(self, panel: SectionDetails, read: Callable[[], str]) -> None:
+    async def _read_result(
+        self, panel: SectionDetails, read: Callable[[], str | AcceptOffer]
+    ) -> None:
         # Keep one read per retained History screen even after timeout/dismissal.
         work = asyncio.create_task(asyncio.to_thread(read))
         try:
@@ -115,7 +165,10 @@ class DetailReader:
             if not done:
                 panel.set_details("Read timed out. Esc and reopen after the local read finishes.")
             result = await work
-            if done:
+            if done and isinstance(result, AcceptOffer) and isinstance(panel, AcceptPanel):
+                panel.offer = result
+                panel.set_details(result.summary)
+            elif done and isinstance(result, str):
                 panel.set_details(result)
         except Exception:
             panel.set_details("Result unavailable. Esc and reopen to retry.")
@@ -136,6 +189,7 @@ class SectionScreen(Screen):
     BINDINGS = [
         ("u", "refresh", "Refresh/retry"),
         Binding("l", "saved_log", "Saved log", show=False),
+        Binding("a", "check_acceptance", "Check acceptance", show=False),
     ]
 
     def __init__(
@@ -145,12 +199,15 @@ class SectionScreen(Screen):
         location: str = "",
         load_detail: Callable[[Item], str] | None = None,
         load_archive: Callable[[Item], str] | None = None,
+        check_acceptance: Callable[[Item], AcceptOffer | str] | None = None,
     ) -> None:
         super().__init__()
         self.section = section
         self.load = load
         self.load_detail = load_detail
         self.load_archive = load_archive
+        self.check_acceptance = check_acceptance
+        self.mode_label = "Confirm to accept" if check_acceptance else "Read-only"
         self.location = location
         self.snapshot = Section((), "")
         self.loading = False
@@ -162,7 +219,8 @@ class SectionScreen(Screen):
     def compose(self) -> ComposeResult:
         yield Header()
         yield Static(
-            Text(f"FlowForge / {self.location}{self.section} · Read-only"), id="section_heading"
+            Text(f"FlowForge / {self.location}{self.section} · {self.mode_label}"),
+            id="section_heading",
         )
         yield DataTable(id="section_table", cursor_type="row")
         yield Static("", id="section_preview")
@@ -187,7 +245,7 @@ class SectionScreen(Screen):
         self.query_one("#section_preview", Static).display = not compact
         hint = " · Resize to 60×18" if compact else ""
         self.query_one("#section_heading", Static).update(
-            Text(f"FlowForge / {self.location}{self.section} · Read-only{hint}")
+            Text(f"FlowForge / {self.location}{self.section} · {self.mode_label}{hint}")
         )
 
     def on_screen_resume(self) -> None:
@@ -262,6 +320,8 @@ class SectionScreen(Screen):
         status = snapshot.message
         if self.load_archive and snapshot.items:
             status += " · l saved log"
+        if self.check_acceptance and snapshot.items:
+            status += " · a check acceptance"
         if old and selected is None:
             status = "Selection disappeared. " + status
         self.query_one("#section_status", Static).update(Text(status))
@@ -287,6 +347,12 @@ class SectionScreen(Screen):
                 self.app.push_screen(SectionDetails(self.section, item.details))
                 return
             self._open_selected("Run result", item, detail)
+
+    def action_check_acceptance(self) -> None:
+        item, check = self._current(), self.check_acceptance
+        if check and item and self.is_active and not self.loading:
+            if not self._reader.open(self, "Acceptance", lambda: check(item), confirm=True):
+                self.query_one("#section_status", Static).update("Previous read still pending.")
 
     def action_saved_log(self) -> None:
         item = self._current()

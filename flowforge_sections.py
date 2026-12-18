@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,8 +16,14 @@ from flowforge_navigation import ProjectScope, project_scope
 from flowforge_pool_identity import IdentityConflict, RegistrationView, read_registration_views
 from flowforge_pool_models import IdentityBinding, TaskRef
 from flowforge_profile_selection import describe_profile
-from flowforge_review import recorded_review, review_status
-from flowforge_run_evidence import verified_manifest, verify_result
+from flowforge_review import (
+    DecisionPin,
+    current_receipt_digest,
+    decide,
+    recorded_review,
+    review_status,
+)
+from flowforge_run_evidence import digest_mapping, verified_manifest, verify_result
 from flowforge_storage import read_tasks_jsonl, validate_queue
 from flowforge_trello_export import integration_status
 from flowforge_trello_state import State, SyncError
@@ -204,6 +211,18 @@ def _run_selection(task_id: str, entry: Task, binding: IdentityBinding | None) -
     )
 
 
+def _validate_scoped_queue(tasks: list[Task], binding: IdentityBinding | None) -> None:
+    validate_queue(tasks)
+    if any("platform_task_ref" in t or "platform_schema_version" in t for t in tasks):
+        if binding is None or any(
+            type(t.get("platform_schema_version")) is not int
+            or t["platform_schema_version"] != 1
+            or t.get("platform_task_ref") != binding.task_ref(t["id"]).to_json()
+            for t in tasks
+        ):
+            raise ValueError("Incomplete or mismatched task identity")
+
+
 def _project_items(
     section: str,
     project: RegistrationView,
@@ -268,15 +287,7 @@ def _project_items(
         next(context.tasks_dir.iterdir(), None)
     binding = project.binding
     tasks = read_tasks_jsonl(context.tasks_file)
-    validate_queue(tasks)
-    if any("platform_task_ref" in t or "platform_schema_version" in t for t in tasks):
-        if binding is None or any(
-            type(t.get("platform_schema_version")) is not int
-            or t["platform_schema_version"] != 1
-            or t.get("platform_task_ref") != binding.task_ref(t["id"]).to_json()
-            for t in tasks
-        ):
-            raise ValueError("Incomplete or mismatched task identity")
+    _validate_scoped_queue(tasks, binding)
 
     if selected_task is not None:
         tasks = [task for task in tasks if task["id"] == selected_task]
@@ -580,3 +591,84 @@ def load_saved_log(context: RuntimeContext, task_id: str, item: Item | None = No
         "Logs", context, task_id, selected_run=item.run if item else None
     )
     return section.items[0].details if len(section.items) == 1 else section.message
+
+
+@dataclass(frozen=True)
+class AcceptOffer:
+    summary: str
+    submit: Callable[[], None]
+
+
+def prepare_accept(context: RuntimeContext, item: Item) -> AcceptOffer | str:
+    """Explicit read-only eligibility check for one selected run, never a dispatch."""
+    selection = item.run
+    task_id = item.key[2]
+    unavailable = "No current acceptance decision for this exact result."
+    if (
+        selection is None
+        or not task_id
+        or selection.task_ref is None
+        or not selection.platform_run_id
+        or not selection.request_id
+        or item.key != (context.project_id, project_scope(context), task_id, selection.attempt_id)
+    ):
+        return unavailable
+
+    def selected_row() -> Task:
+        view = next(
+            (
+                v
+                for v in read_registration_views(context.config_dir)
+                if v.registration == context.project_id and v.context == context
+            ),
+            None,
+        )
+        if (
+            view is None
+            or view.error_reason
+            or view.binding is None
+            or view.binding.task_ref(task_id) != selection.task_ref
+        ):
+            raise ValueError("Registration changed")
+        rows = read_tasks_jsonl(context.tasks_file)
+        _validate_scoped_queue(rows, view.binding)
+        row = next((r for r in rows if r["id"] == task_id), None)
+        if row is None or not row.get("history"):
+            raise ValueError("No current attempt")
+        current = row["history"][-1]
+        records = validated_runner_records(context, [row])
+        matches = [
+            entry
+            for key, entry in records
+            if key == task_id and _run_selection(key, entry, view.binding) == selection
+        ]
+        if len(matches) != 1 or matches[0] != current or not current.get("run_snapshot"):
+            raise ValueError("Not the current isolated run")
+        _validate_attempt(task_id, current, view.binding)
+        return row
+
+    try:
+        row = selected_row()
+        result = review_status(context, task_id, expected_row=row, canonical_only=True)
+        if result.get("action") != "decide":
+            return unavailable
+        target = result["target"]
+        decision_id = result["decision_id"]
+        pin = DecisionPin(
+            digest_mapping(target),
+            current_receipt_digest(result["reviews"], decision_id),
+            selected_row,
+        )
+
+        def submit() -> None:
+            decide(context, task_id, decision_id, "accept", pin=pin)
+
+        return AcceptOffer(
+            f"Project: {_label(context.project_id)}\nTask: {_label(task_id)}\n"
+            f"Attempt: {_label(selection.attempt_id)}\nRun: {_label(selection.platform_run_id)}\n"
+            f"Result SHA-256: {_label(target['fingerprint'])}\n"
+            "Only this result will be accepted. Y confirms; Enter or Esc cancels.",
+            submit,
+        )
+    except _READ_ERRORS:
+        return unavailable

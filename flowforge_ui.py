@@ -51,6 +51,7 @@ from flowforge_sections import (
     load_project_section,
     load_run_details,
     load_saved_log,
+    prepare_accept,
 )
 from flowforge_theme import (
     COLOR_DIM,
@@ -1717,6 +1718,9 @@ class TasksUI(App[None]):
                 lambda: load_project_section(section, context, task_id),
                 location=f"{context.project_id} / ",
                 load_archive=(lambda item: load_saved_log(context, task_id, item))
+                if section == "Runs" and task_id is not None
+                else None,
+                check_acceptance=(lambda item: prepare_accept(context, item))
                 if section == "Runs" and task_id is not None
                 else None,
                 load_detail=(lambda item: load_run_details(context, item))

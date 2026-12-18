@@ -9,6 +9,8 @@ import pwd
 import subprocess
 import sys
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -361,9 +363,13 @@ def _count(row: Record, revision: int) -> int:
 
 
 def review_status(
-    context: RuntimeContext, task_id: str, *, expected_row: Record | None = None
+    context: RuntimeContext,
+    task_id: str,
+    *,
+    expected_row: Record | None = None,
+    canonical_only: bool = False,
 ) -> Record:
-    _, data = _store(context, task_id)
+    _, data = _store(context, task_id, canonical_only=canonical_only)
     row = _task_row(context, task_id)
     count = _count(row, task_revision(row))
     result: Record = {
@@ -423,13 +429,53 @@ def review_status(
     return result
 
 
+def current_receipt_digest(reviews: list[Record], decision_id: str) -> str:
+    """Bind the opportunity, not a later decision, and reject ambiguous receipts."""
+    if not isinstance(decision_id, str) or str(UUID(decision_id)) != decision_id:
+        raise ValueError("Invalid decision identifier")
+    matches = [r for r in reviews if r.get("decision_id") == decision_id]
+    if len(matches) != 1 or matches[0] is not reviews[-1]:
+        raise ValueError("Ambiguous or stale decision identifier")
+    return digest_mapping({k: v for k, v in matches[0].items() if k != "decision"})
+
+
+@dataclass(frozen=True)
+class DecisionPin:
+    target_digest: str
+    receipt_digest: str
+    read_selected_row: Callable[[], Record]
+
+
 def decide(
-    context: RuntimeContext, task_id: str, decision_id: str, action: str, reason: str = ""
+    context: RuntimeContext,
+    task_id: str,
+    decision_id: str,
+    action: str,
+    reason: str = "",
+    *,
+    pin: DecisionPin | None = None,
 ) -> Record:
     if action not in {"accept", "return", "reject"} or (action != "accept" and not reason.strip()):
         raise ValueError("Return and rejection require a reason")
     with _lease(context):
-        path, data = _store(context, task_id)
+        # A retained TUI selection is not authority: verify it under the same lease
+        # as the write, including the idempotent (already decided) branch.
+        row = pin.read_selected_row() if pin is not None else None
+        path, data = _store(context, task_id, canonical_only=pin is not None)
+        checked = (
+            review_status(context, task_id, expected_row=row, canonical_only=True)
+            if pin is not None
+            else None
+        )
+        if pin is not None and (
+            checked is None
+            or not checked.get("target")
+            or digest_mapping(checked["target"]) != pin.target_digest
+            or current_receipt_digest(data["reviews"], decision_id) != pin.receipt_digest
+            or current_receipt_digest(checked["reviews"], decision_id) != pin.receipt_digest
+            or not (checked.get("action") == "decide" or checked.get("state") == "done")
+        ):
+            raise ValueError("Selected decision is no longer current")
         decision = {"action": action, "reason": reason, "actor": pwd.getpwuid(os.getuid()).pw_name}
         for review in data["reviews"]:
             if review.get("decision_id") != decision_id:
@@ -438,7 +484,7 @@ def decide(
                 if any(review["decision"][k] != v for k, v in decision.items()):
                     raise ValueError("Conflicting decision")
                 return review
-            status = review_status(context, task_id)
+            status = checked if checked is not None else review_status(context, task_id)
             if status.get("decision_id") != decision_id or status["action"] != "decide":
                 raise ValueError("Stale, expired or superseded decision")
             issued = time.time()

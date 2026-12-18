@@ -1,6 +1,8 @@
 """Read-only platform sections, including malformed and ambiguous local data."""
 
+import asyncio
 import hashlib
+import json
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -39,7 +41,7 @@ class SectionTests(ProjectCase):
     def record(self):
         return cancelled_attempt(self.context, self.binding, self.state, self.task_id)
 
-    def sealed_attempt(self):
+    def sealed_attempt(self, input_digest=None):
         entry = self.record()
         entry.pop("dispatch_proven_absent")
         entry["outcome"] = "succeeded"
@@ -73,6 +75,8 @@ class SectionTests(ProjectCase):
         ]
         snap = entry["run_snapshot"]
         snap.update(base_revision="1" * 40, task_revision=1)
+        if input_digest is not None:
+            snap["input_sha256"] = input_digest
         bundle = Path(snap["run_root"]) / "bundle"
         bundle.mkdir(parents=True)
         data = b"private file contents must never render"
@@ -114,6 +118,144 @@ class SectionTests(ProjectCase):
             "findings": ["secret-review-body"],
         }
         return entry, receipt
+
+    def pending_acceptance(self):
+        old = self.record()
+        digest = hashlib.sha256(review._task_file(self.context, self.row).read_bytes()).hexdigest()
+        entry, _ = self.sealed_attempt(digest)
+        self.row["history"] = [old, entry]
+        self.save()
+        manifest = json.loads(Path(entry["result_evidence"]["manifest"]).read_bytes())
+        rules = self.base / "criteria.json"
+        storage.atomic_json(rules, {"schema_version": 1, "artifacts": manifest["artifact_digests"]})
+        # Use the same deterministic verification code, without starting an external worker.
+        with mock.patch.object(review, "_run", side_effect=review._check):
+            receipt = review.start_review(
+                self.context, self.task_id, entry["request_id"], rules, str(uuid4())
+            )
+        self.assertEqual(receipt["verdict"], "passed")
+        current, previous = sections.load_project_section("Runs", self.context, self.task_id).items
+        self.assertIsInstance(sections.prepare_accept(self.context, previous), str)
+        offer = sections.prepare_accept(self.context, current)
+        self.assertIsInstance(offer, sections.AcceptOffer)
+        return offer, receipt
+
+    def test_accept_only_exact_current_result_and_repeat_is_idempotent(self):
+        offer, receipt = self.pending_acceptance()
+        queue = self.context.tasks_file.read_bytes()
+        self.assertIn(receipt["target"]["fingerprint"], offer.summary)
+        self.assertEqual(review.review_status(self.context, self.task_id)["action"], "decide")
+        offer.submit()
+        path, data = review._store(self.context, self.task_id)
+        self.assertEqual(data["reviews"][-1]["decision"]["action"], "accept")
+        self.assertEqual(review.review_status(self.context, self.task_id)["state"], "done")
+        after = path.read_bytes()
+        offer.submit()
+        self.assertEqual(path.read_bytes(), after)
+        self.assertEqual(self.context.tasks_file.read_bytes(), queue)
+
+    def test_expired_superseded_or_rebound_acceptance_cannot_write(self):
+        offer, receipt = self.pending_acceptance()
+        path, _ = review._store(self.context, self.task_id)
+        before = path.read_bytes()
+        with mock.patch.object(review.time, "time", return_value=receipt["expires_at"]):
+            with self.assertRaises(ValueError):
+                offer.submit()
+        self.assertEqual(path.read_bytes(), before)
+        self.row["history"].append(self.record())
+        self.save()
+        with self.assertRaises(ValueError):
+            offer.submit()
+        self.assertEqual(path.read_bytes(), before)
+        self.row["history"].pop()
+        self.save()
+        registration = json.loads(self.context.config_file.read_bytes())
+        registration["runs_dir"] = str(self.base / "relocated")
+        storage.atomic_json(self.context.config_file, registration)
+        with self.assertRaises(ValueError):
+            offer.submit()
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_ambiguous_decision_and_changed_scope_do_not_write(self):
+        offer, receipt = self.pending_acceptance()
+        path, data = review._store(self.context, self.task_id)
+        data["reviews"].insert(0, {**receipt, "review_id": str(uuid4())})
+        review._save(path, data)
+        before = path.read_bytes()
+        with self.assertRaises(ValueError):
+            offer.submit()
+        self.assertEqual(path.read_bytes(), before)
+        data["reviews"].pop(0)
+        review._save(path, data)
+        before = path.read_bytes()
+        data["reviews"][0]["decision_id"] = "not-a-uuid"
+        review._save(path, data)
+        current = sections.load_project_section("Runs", self.context, self.task_id).items[0]
+        self.assertIsInstance(sections.prepare_accept(self.context, current), str)
+        with self.assertRaises(ValueError):
+            offer.submit()
+        data["reviews"][0]["decision_id"] = receipt["decision_id"]
+        review._save(path, data)
+        self.row["platform_schema_version"] = True
+        self.context.tasks_file.write_text(json.dumps(self.row) + "\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            offer.submit()
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_keyboard_accept_requires_y_on_fresh_exact_offer(self):
+        try:
+            from flowforge_ui import TasksUI
+        except ModuleNotFoundError as e:
+            if e.name not in {"textual", "rich"}:
+                raise
+            self.skipTest("TUI extras unavailable")
+        self.pending_acceptance()
+        path, _ = review._store(self.context, self.task_id)
+        before = path.read_bytes()
+        app = TasksUI(menu=True)
+
+        async def keyboard():
+            async with app.run_test(size=(90, 30)) as pilot:
+                for _ in range(100):
+                    await pilot.pause(0.02)
+                    if app.screen is app.projects_screen and not app.projects_screen.loading:
+                        break
+                await pilot.press("enter", "h")
+                for _ in range(100):
+                    if getattr(getattr(app.screen, "snapshot", None), "items", ()):
+                        break
+                    await pilot.pause(0.02)
+                history = app.screen
+
+                async def prompt():
+                    await pilot.press("a")
+                    panel = app.screen
+                    for _ in range(100):
+                        if getattr(panel, "offer", None) is not None:
+                            break
+                        await pilot.pause(0.02)
+                    self.assertIsNotNone(panel.offer)
+                    return panel
+
+                await prompt()
+                self.assertEqual(path.read_bytes(), before)
+                await pilot.press("enter")
+                self.assertIs(app.screen, history)
+                await prompt()
+                await pilot.press("escape")
+                self.assertEqual(path.read_bytes(), before)
+                panel = await prompt()
+                await pilot.press("y", "y")
+                for _ in range(100):
+                    if "Accepted this exact result" in panel.details:
+                        break
+                    await pilot.pause(0.02)
+                self.assertIn("Accepted this exact result", panel.details)
+                await pilot.press("escape")
+                self.assertIs(app.screen, history)
+                self.assertEqual(review.review_status(self.context, self.task_id)["state"], "done")
+
+        asyncio.run(keyboard())
 
     def test_open_specific_historical_bundle_and_review_without_trusting_paths(self):
         old, receipt = self.sealed_attempt()
