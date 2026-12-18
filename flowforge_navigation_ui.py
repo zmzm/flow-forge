@@ -45,7 +45,8 @@ class NavigationHelp(ModalScreen[None]):
                 "↑/↓ select · Enter open · Esc back · ? help\n"
                 "Projects: / filter · u refresh/retry · d project paths and queue details.\n"
                 "Projects: a opens recorded attention items when shown.\n"
-                "Task views: h recorded runs · i settings and integration · Enter details.\n"
+                "Task views: h recorded runs · l live feed, then a saved log · i settings.\n"
+                "Task runs: l opens the selected attempt’s saved log.\n"
                 "Project tasks: f filter · u refresh · e edit · g workflow · r run · s stop\n"
                 "Profiles: w project default · p task override · Enter save · Esc cancel\n\n"
                 "Opening a screen never starts work.\n"
@@ -91,6 +92,37 @@ class SectionDetails(ModalScreen[None]):
         self.dismiss(None)
 
 
+class DetailReader:
+    """One bounded background read per owner, including after Escape or timeout."""
+
+    def __init__(self) -> None:
+        self.pending = False
+
+    def open(self, owner: Screen, title: str, read: Callable[[], str]) -> bool:
+        if self.pending:
+            return False
+        self.pending = True
+        panel = SectionDetails(title, "Loading selected attempt…")
+        owner.app.push_screen(panel)
+        owner.run_worker(self._read_result(panel, read))
+        return True
+
+    async def _read_result(self, panel: SectionDetails, read: Callable[[], str]) -> None:
+        # Keep one read per retained History screen even after timeout/dismissal.
+        work = asyncio.create_task(asyncio.to_thread(read))
+        try:
+            done, _ = await asyncio.wait({work}, timeout=SECTION_READ_TIMEOUT)
+            if not done:
+                panel.set_details("Read timed out. Esc and reopen after the local read finishes.")
+            result = await work
+            if done:
+                panel.set_details(result)
+        except Exception:
+            panel.set_details("Result unavailable. Esc and reopen to retry.")
+        finally:
+            self.pending = False
+
+
 class SectionScreen(Screen):
     """A retained snapshot and cursor per menu section, never an execution owner."""
 
@@ -101,7 +133,10 @@ class SectionScreen(Screen):
     #section_preview { height: 5; margin: 0 1; padding: 0 1; border: round $plum-divider; }
     #section_status { height: auto; max-height: 3; margin: 0 1; }
     """
-    BINDINGS = [("u", "refresh", "Refresh/retry")]
+    BINDINGS = [
+        ("u", "refresh", "Refresh/retry"),
+        Binding("l", "saved_log", "Saved log", show=False),
+    ]
 
     def __init__(
         self,
@@ -109,18 +144,20 @@ class SectionScreen(Screen):
         load: Callable[[], Section],
         location: str = "",
         load_detail: Callable[[Item], str] | None = None,
+        load_archive: Callable[[Item], str] | None = None,
     ) -> None:
         super().__init__()
         self.section = section
         self.load = load
         self.load_detail = load_detail
+        self.load_archive = load_archive
         self.location = location
         self.snapshot = Section((), "")
         self.loading = False
         self._generation = 0
         self._read_timeout: Timer | None = None
         self._read_pending = False
-        self._detail_pending = False
+        self._reader = DetailReader()
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -159,7 +196,7 @@ class SectionScreen(Screen):
 
     @property
     def read_pending(self) -> bool:
-        return self._read_pending or self._detail_pending
+        return self._read_pending or self._reader.pending
 
     def action_refresh(self) -> None:
         if self._read_pending:
@@ -223,6 +260,8 @@ class SectionScreen(Screen):
             table.scroll_to(y=scroll, animate=False)
         self._preview()
         status = snapshot.message
+        if self.load_archive and snapshot.items:
+            status += " · l saved log"
         if old and selected is None:
             status = "Selection disappeared. " + status
         self.query_one("#section_status", Static).update(Text(status))
@@ -247,30 +286,18 @@ class SectionScreen(Screen):
             if detail is None:
                 self.app.push_screen(SectionDetails(self.section, item.details))
                 return
-            if self._detail_pending:
-                self.query_one("#section_status", Static).update(
-                    "Previous result read is pending. Reopen after it finishes."
-                )
-                return
-            panel = SectionDetails("Run result", "Loading selected attempt…")
-            self._detail_pending = True
-            self.app.push_screen(panel)
-            self.run_worker(self._read_result(panel, lambda: detail(item)))
+            self._open_selected("Run result", item, detail)
 
-    async def _read_result(self, panel: SectionDetails, read: Callable[[], str]) -> None:
-        # Keep one read per retained History screen even after timeout/dismissal.
-        work = asyncio.create_task(asyncio.to_thread(read))
-        try:
-            done, _ = await asyncio.wait({work}, timeout=SECTION_READ_TIMEOUT)
-            if not done:
-                panel.set_details("Read timed out. Esc and reopen after the local read finishes.")
-            result = await work
-            if done:
-                panel.set_details(result)
-        except Exception:
-            panel.set_details("Result unavailable. Esc and reopen to retry.")
-        finally:
-            self._detail_pending = False
+    def action_saved_log(self) -> None:
+        item = self._current()
+        if self.load_archive and item and self.is_active and not self.loading:
+            self._open_selected("Saved log", item, self.load_archive)
+
+    def _open_selected(self, title: str, item: Item, load: Callable[[Item], str]) -> None:
+        if not self._reader.open(self, title, lambda: load(item)):
+            self.query_one("#section_status", Static).update(
+                "Previous result read is pending. Reopen after it finishes."
+            )
 
 
 class ProjectFilter(Input):

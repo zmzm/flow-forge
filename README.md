@@ -41,8 +41,9 @@ notices are expected until you set up a workflow for execution.
 
 Press **Enter** to open the project or view a task, **/** to filter, **Esc** to go
 back, and **?** for help. In a project, **h** shows the selected task's recorded
-attempts, **l** opens the current event feed, and **i** shows local settings and
-integrations. Exit with **q**. The sample directory is left on disk; the project's
+attempts (**l** opens the selected attempt's saved log). From the task list,
+**l** opens the live feed and **a** there opens the task's last saved log.
+**i** shows local settings and integrations. Exit with **q**. The sample directory is left on disk; the project's
 registration is only visible when using its isolated config directory.
 
 <details>

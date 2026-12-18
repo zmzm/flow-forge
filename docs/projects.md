@@ -434,3 +434,20 @@ Native attempts without a sealed bundle still show their recorded outcome;
 older, unversioned history and archive log files are not treated as results.
 **Esc** returns to the same attempt, and **Esc** again to the selected task.
 Navigation does not run a model or change the queue.
+
+### Read a saved log without running the task
+
+In the task list press **l** for the current screen’s live event feed. Press
+**a** there to inspect the selected task's last explicitly recorded log. For a
+specific native attempt use **h**, select the attempt, then press **l**. Esc
+returns without changing the selection. Only a direct regular file in this
+registered project's exclusive runs directory is eligible. Its name, recorded
+reference and FlowForge header must agree on the task and attempt. Old files
+without that evidence stay unavailable; the UI never searches for a similar log.
+
+The view shows at most the last 16 KiB / 100 lines as literal text. Archives
+may contain private prompts or tool output; inspect before sharing. A recorded
+duration is shown only for the matching history entry. Reported tokens/model
+come from recognized events for an explicitly recorded OpenCode session in the
+displayed tail: step counts are **not** whole-run totals. Missing observations
+are not estimated, and configured models are not presented as observed.

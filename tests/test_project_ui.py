@@ -440,6 +440,80 @@ class ProjectNavigationUITests(ProjectCase, unittest.IsolatedAsyncioTestCase):
                 return screen
         self.fail("Section did not finish loading")
 
+    async def test_log_keyboard_latest_and_exact_older_attempt_are_distinct(self):
+        other = self.two_projects()
+        migration.apply_import(other, actor="tester")
+        rows = pr.read_tasks_jsonl(other.tasks_file)
+        row = rows[0]
+        task_id = row["id"]
+        binding = read_valid_identity(other)
+        other.runs_dir.mkdir(parents=True, exist_ok=True)
+        history = []
+        for digit, marker in (("a", "older only"), ("b", "latest only")):
+            entry = cancelled_attempt(other, binding, self.state, task_id)
+            entry.pop("run_snapshot")
+            entry.pop("dispatch_proven_absent")
+            entry["phase"] = "prepared"
+            entry.pop("outcome")
+            entry["steps"] = [
+                {
+                    "step_id": "build",
+                    "phase": "prepared",
+                    "outputs": [],
+                    "permission_refs": [],
+                    "observations": [],
+                    "last_sequence": 0,
+                    "snapshot": {
+                        "role": "builder",
+                        "runner": "opencode",
+                        "native_binding": "build",
+                        "digest": "fixture",
+                        "model": None,
+                        "instructions_digest": None,
+                        "config_digest": None,
+                        "resolved_from": {},
+                    },
+                }
+            ]
+            attempt = f"20261218_142001_{digit * 32}_{task_id}"
+            entry["attempt_id"] = entry["ref"]["attempt_id"] = attempt
+            path = other.runs_dir / f"{attempt}.log"
+            entry["log_path"] = str(path)
+            path.write_text(f"Task {task_id}, attempt {attempt}\n{marker}\n")
+            history.append(entry)
+        row.update(history=history, attempt_id=attempt, last_run_log=str(path))
+        storage.write_tasks_jsonl(other.tasks_file, rows)
+        before = other.tasks_file.read_bytes()
+        app = ui.TasksUI(menu=True)
+
+        async def open_and_assert(pilot, key, expected, unexpected):
+            await pilot.press(key)
+            panel = app.screen
+            self.assertIsInstance(panel, navigation_ui.SectionDetails)
+            for _ in range(100):
+                if expected in panel.details:
+                    break
+                await pilot.pause(0.01)
+            self.assertIn(expected, panel.details)
+            self.assertNotIn(unexpected, panel.details)
+            await pilot.press("escape")
+
+        with mock.patch.object(ui.Execution, "open", side_effect=AssertionError("dispatched")):
+            async with app.run_test(size=(80, 24)) as pilot:
+                await self.loaded(pilot)
+                await pilot.press("down", "enter", "l")
+                taskview = app.screen
+                self.assertTrue(taskview.has_class("show-logs"))
+                await open_and_assert(pilot, "a", "latest only", "older only")
+                self.assertIs(app.focused, taskview.query_one(RichLog))
+                await pilot.press("escape", "h")
+                history_view = await self.section_loaded(pilot)
+                await pilot.press("down")
+                await open_and_assert(pilot, "l", "older only", "latest only")
+                self.assertIs(app.screen, history_view)
+                self.assertEqual(history_view.query_one(DataTable).cursor_row, 1)
+        self.assertEqual(before, other.tasks_file.read_bytes())
+
     async def test_history_enter_opens_selected_attempt_and_esc_retraces_project(self):
         other = self.two_projects()
         migration.apply_import(other, actor="tester")
