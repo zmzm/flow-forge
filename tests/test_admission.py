@@ -9,7 +9,7 @@ from tests import _bootstrap as _bootstrap
 
 # isort: split
 
-from flowforge_admission import admission, candidate, validate_pipeline
+from flowforge_admission import _injected, admission, candidate, validate_pipeline
 from flowforge_pool_models import Dependency, DependencySelector, TaskRef
 from flowforge_storage import acquire_execution, atomic_json, read_tasks_jsonl, write_tasks_jsonl
 from pipeline_runner import build_pipeline_steps
@@ -135,6 +135,27 @@ class AdmissionTests(ProjectCase):
         self.document.write_text("changed")
         with self.assertRaisesRegex(ValueError, "stale"):
             validate_pipeline(self.context, grant, running, steps, initial=False)
+
+    def test_injected_path_substitution_cannot_match_literal_placeholder(self):
+        path = self.library / "resource.md"
+        path.write_text(str(self.library))
+        before = _injected(self.context, self.library)
+        path.write_text("{{run_config}}")
+        self.assertNotEqual(before, _injected(self.context, self.library))
+
+    def test_project_json_supports_verified_unicode_reference(self):
+        prompt = self.workspace / ".opencode/prompts/café.md"
+        prompt.parent.mkdir(parents=True)
+        prompt.write_text("reviewed")
+        resource = self.library / "resources/config.json"
+        resource.parent.mkdir(exist_ok=True)
+        resource.write_text("[]")
+        (self.workspace / "opencode.json").write_text(
+            '{"agent":{"extra":{"prompt":"{file:.opencode/prompts/café.md}"}}}'
+        )
+        self.git("add", ".")
+        self.git("commit", "-qm", "add verified prompt")
+        self.refresh()
 
     def test_decoded_json_reference_requires_verified_target(self):
         external = self.base / "outside.md"
