@@ -113,6 +113,15 @@ Readable queue means only that the queue could be read, not that an executor or
 integration is online. Unsynced directory projects show an explicit sync hint;
 use the existing CLI sync command to create their queues.
 
+In Projects, select a registration and press `p` to check its coordinator pause
+state. Press `y` to confirm the displayed pause or resume action, or Esc to go
+back. Pause blocks new coordinator admissions for that project. Active runs and
+direct CLI and TUI runs are unaffected. Resume starts no work. The panel reports
+unavailable when it cannot verify the pool registration or coordinator state.
+It never initializes or repairs state. See [coordinator setup](coordinator-dispatch.md)
+before using this control. After confirmation, Esc leaves the panel without
+cancelling a pending save. Reopen it to read the latest state.
+
 Navigation never starts execution, synchronizes or recovers queues. On the task
 screen `r` explicitly runs the selection and `s` stops it. While a UI-owned run
 is active, changing project or returning is blocked. Q requests stop and waits
@@ -127,7 +136,7 @@ profiles, and `c` to clear the event feed. `a` on Projects
 opens attention records when present. A recorded active attempt is not a live
 check; integration evidence is local, not a connectivity probe. Enter opens
 details, Esc goes back, and `u` refreshes local data. Coordinator dispatch
-and project pause are not available through these screens.
+remains a CLI action. Use Projects for coordinator pause and resume.
 
 Use `--project-config /path/project.json` on doctor/sync/run/status/reset/TUI as an
 alternative to registration. Registration fails on an existing id. Inspect/edit

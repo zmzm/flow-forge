@@ -17,6 +17,7 @@ from textual.screen import ModalScreen, Screen
 from textual.timer import Timer
 from textual.widgets import Button, DataTable, Footer, Header, Input, Static
 
+import flowforge_dispatch as dispatch
 from flowforge_config import RuntimeContext, resolve_context
 from flowforge_navigation import (
     ProjectListing,
@@ -44,6 +45,7 @@ class NavigationHelp(ModalScreen[None]):
                 "[b]FlowForge navigation[/b]\n\n"
                 "↑/↓ select · Enter open · Esc back · ? help\n"
                 "Projects: / filter · u refresh/retry · d project paths and queue details.\n"
+                "Projects: p checks coordinator pause · y confirms pause/resume.\n"
                 "Projects: a opens recorded attention items when shown.\n"
                 "Task views: h recorded runs · l live feed, then a saved log · i settings.\n"
                 "Task runs: l saved log · a check acceptance for the selected run.\n"
@@ -90,6 +92,67 @@ class SectionDetails(ModalScreen[None]):
 
     def action_close(self) -> None:
         self.dismiss(None)
+
+
+class ProjectPausePanel(SectionDetails):
+    """Offer one explicit change for the registration shown when the panel opened."""
+
+    BINDINGS = [Binding("y,Y", "confirm", "Confirm", show=False)]
+
+    def __init__(self, owner: ProjectsScreen, row: ProjectOverview) -> None:
+        super().__init__(f"Coordinator · {row.project_id}", "Checking project pause…")
+        self.owner = owner
+        self.row = row
+        self.snapshot: dispatch.PauseSnapshot | None = None
+
+    def on_mount(self) -> None:
+        super().on_mount()
+        self.owner.pause_pending = True
+        self.owner.run_worker(self.read_status())
+
+    async def read_status(self) -> None:
+        try:
+            snapshot = await asyncio.to_thread(dispatch.pause_snapshot, self.row.project_id)
+            if snapshot.context != self.row.context:
+                raise ValueError("Project registration changed")
+        except Exception:
+            self.set_details(
+                "Coordinator pause unavailable. Check pool registration and coordinator state. "
+                "Esc to return, then u to refresh Projects."
+            )
+            return
+        finally:
+            self.owner.pause_pending = False
+        self.snapshot = snapshot
+        paused = snapshot.paused
+        status = "Paused" if paused else "Not paused"
+        action = "resume" if paused else "pause"
+        self.set_details(
+            f"{status} · y to {action} coordinator admissions for this project.\n\n"
+            "Only new coordinator admissions are affected. Active runs and direct runs "
+            "are unchanged. Resume starts no work."
+        )
+
+    def action_confirm(self) -> None:
+        if not self.is_active or self.snapshot is None:
+            return
+        snapshot, self.snapshot = self.snapshot, None
+        self.owner.pause_pending = True
+        self.set_details("Saving coordinator pause… Esc leaves without cancelling the change.")
+        self.owner.run_worker(self._save(snapshot))
+
+    async def _save(self, snapshot: dispatch.PauseSnapshot) -> None:
+        try:
+            paused = await asyncio.to_thread(dispatch.confirm_pause, snapshot)
+            self.set_details(
+                "Coordinator paused. Existing runs continue."
+                if paused
+                else "Coordinator not paused. No work started."
+            )
+        except Exception:
+            self.set_details("Change unconfirmed. Esc and reopen to check coordinator status.")
+        finally:
+            self.owner.pause_pending = False
 
 
 class AcceptPanel(SectionDetails):
@@ -497,12 +560,13 @@ class ProjectsScreen(Screen):
     ProjectsScreen.-small #projects_filter { margin-bottom: 0; }
     ProjectsScreen.-small #projects_table { max-height: 5; }
     ProjectsScreen.-small #projects_attention { margin-top: 0; }
-    ProjectsScreen.-small #projects_keys { padding: 0 1; }
+    ProjectsScreen.-compact-keys #projects_keys { padding: 0 1; }
     """
     BINDINGS = [
         ("slash", "filter", "Filter"),
         ("u", "refresh", "Refresh/retry"),
         ("d", "project_details", "Project details"),
+        ("p", "project_pause", "Coordinator pause"),
         Binding("a", "attention", "Attention", show=False),
     ]
 
@@ -514,6 +578,7 @@ class ProjectsScreen(Screen):
         self.on_attention = on_attention
         self.attention = Section((), "")
         self._attention_pending = False
+        self.pause_pending = False
         self.listing = ProjectListing(())
         self._listing_loaded = False
         self.loading = False
@@ -609,17 +674,19 @@ class ProjectsScreen(Screen):
         footer = next(iter(self.query("#projects_keys").results(Static)), None)
         if footer is None:
             return
-        small = self.has_class("-small")
+        compact = self.has_class("-compact-keys")
         if self._home_mode == "welcome":
             actions = [("Enter", "Setup"), ("u", "Refresh")]
         elif self._home_mode == "single":
             actions = [("Enter", "Open"), ("d", "Info"), ("u", "Refresh")]
         else:
             actions = [("↑↓", "Select"), ("/", "Filter"), ("Enter", "Open"), ("d", "Info")]
-        if not small and (self.attention.items or self.attention.incomplete):
+        if self._home_mode != "welcome":
+            actions.append(("p", "Pause"))
+        if not compact and (self.attention.items or self.attention.incomplete):
             actions.append(("a", "Attention"))
         actions.extend((("?", "Help"), ("q", "Quit")))
-        keys = Text("  " if not small else " ").join(
+        keys = Text(" " if compact or self.size.width < 81 else "  ").join(
             Text().append(key, style=f"bold {COLOR_FOCUS}").append(" " + label)
             for key, label in actions
         )
@@ -631,6 +698,7 @@ class ProjectsScreen(Screen):
         spaced = event.size.height >= 28 and not small
         desktop = width >= 84
         self.set_class(small, "-small")
+        self.set_class(small or width < 74, "-compact-keys")
         self.set_class(spaced, "-spaced")
         self.set_class(desktop, "-desktop")
         self.set_class(spaced and event.size.height >= 35, "-tall")
@@ -718,6 +786,18 @@ class ProjectsScreen(Screen):
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "projects_filter":
             self.query_one(DataTable).focus()
+
+    def action_project_pause(self) -> None:
+        index = self.query_one(DataTable).cursor_row
+        if self.loading or not self.is_active or not 0 <= index < len(self._visible):
+            return
+        row = self._visible[index]
+        if self._marked != row.project_id:
+            return
+        if self.pause_pending:
+            self.notify("A coordinator check or change is pending. Reopen when it finishes.")
+            return
+        self.app.push_screen(ProjectPausePanel(self, row))
 
     def action_project_details(self) -> None:
         if self._detail_text and not self.loading:
