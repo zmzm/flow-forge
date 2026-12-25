@@ -10,7 +10,11 @@ from contextlib import ExitStack
 from uuid import UUID
 
 from flowforge_admission import admission
-from flowforge_attempts import validated_runner_records
+from flowforge_attempts import (
+    assert_dispatch_allowed,
+    clear_native_terminal_guard,
+    validated_runner_records,
+)
 from flowforge_config import RuntimeContext, state_home
 from flowforge_coordinator_offline import Grant, Observation, OfflineCoordinator, Plan, Receipt
 from flowforge_execution import Execution
@@ -19,7 +23,7 @@ from flowforge_opencode import RunControl
 from flowforge_pool_identity import read_registration_views
 from flowforge_pool_models import IdentityBinding, RunRef, TaskRef
 from flowforge_run_workspace import PilotReservation
-from flowforge_storage import read_tasks_jsonl, validate_queue
+from flowforge_storage import file_transaction, read_tasks_jsonl, validate_queue, write_tasks_jsonl
 
 
 def _scope(project: str, task: TaskRef | None = None) -> tuple[RuntimeContext, IdentityBinding]:
@@ -51,10 +55,19 @@ def _history(context: RuntimeContext, plan: Plan) -> dict | None:
     if [r.get("platform_task_ref") for r in rows if r["id"] == task.local_id] != [task.to_json()]:
         raise ValueError("Coordinator task identity changed")
     request, run = str(plan.grant.request), str(plan.run.run_id)
+    if any(
+        "runner_schema_version" not in entry
+        and (entry.get("request_id") == request or entry.get("platform_run_id") == run)
+        for row in rows
+        for entry in row.get("history", [])
+    ):
+        raise ValueError("Coordinator request conflicts with unscoped history")
     matches = [
         (key, entry)
         for key, entry in validated_runner_records(context, rows)
-        if entry["ref"]["request_id"] == request or entry.get("platform_run_id") == run
+        if entry["ref"]["request_id"] == request
+        or entry.get("request_id") == request
+        or entry.get("platform_run_id") == run
     ]
     if not matches:
         return None
@@ -65,10 +78,69 @@ def _history(context: RuntimeContext, plan: Plan) -> dict | None:
         or entry.get("platform_run_id") != run
         or entry["ref"]["request_id"] != request
         or entry.get("request_id") != request
+        or entry.get("attempt_id") != entry["ref"]["attempt_id"]
         or entry.get("run_snapshot") is not None
+        or not entry["steps"]
+        or len(entry["steps"][0].get("inputs", [])) != 1
+        or entry["steps"][0]["inputs"][0].get("digest") != plan.grant.target.source_digest
+        or any(step["snapshot"]["runner"] != "opencode" for step in entry["steps"])
+        or (
+            entry["phase"] == "terminal"
+            and (
+                entry.get("ok") is not (entry["outcome"] == "succeeded")
+                or entry.get("status") != ("done" if entry["outcome"] == "succeeded" else "failed")
+                or (
+                    entry["outcome"] == "succeeded"
+                    and any(
+                        len(step["outputs"]) != 1 or step.get("outputs_accepted") is not True
+                        for step in entry["steps"]
+                    )
+                )
+            )
+        )
     ):
         raise ValueError("Conflicting coordinator attempt history")
     return entry
+
+
+def _terminal(context: RuntimeContext, plan: Plan) -> dict | None:
+    lease = Execution.open(context)
+    if lease is None:
+        return None
+    with lease, file_transaction(context.tasks_file):
+        entry = _history(context, plan)
+        if entry is None or entry["phase"] != "terminal":
+            return None
+        rows = read_tasks_jsonl(context.tasks_file)
+        row = next(r for r in rows if r["id"] == plan.run.task.local_id)
+        if row.get("attempt_id") == entry["attempt_id"]:
+            if (
+                row.get("execution_request_id") != str(plan.grant.request)
+                or row.get("execution_project") != context.project_id
+                or row.get("execution_workspace") != str(context.workspace)
+            ):
+                raise ValueError("Current task attempt conflicts with native history")
+            if row["history"][-1] != entry:
+                raise ValueError("Newer task history prevents recovery")
+            clear_native_terminal_guard(context, entry, lease=lease._require_open())
+            if row.get("status") == "running":
+                if entry["outcome"] == "succeeded":
+                    outputs = {
+                        step["step_id"]: step["outputs"][0]["path"] for step in entry["steps"]
+                    }
+                    row.update(
+                        status="done",
+                        stage=None,
+                        stage_id=None,
+                        stage_fingerprint=None,
+                        outputs={**row.get("outputs", {}), **outputs},
+                    )
+                else:
+                    row["status"] = "failed"
+                write_tasks_jsonl(context.tasks_file, rows)
+        elif row.get("execution_request_id") == str(plan.grant.request):
+            raise ValueError("Request points to another native attempt")
+        return entry
 
 
 class _Native:
@@ -87,10 +159,8 @@ class _Native:
 
     def lookup(self, plan: Plan) -> Observation | None:
         context, _ = _scope(self.project, plan.run.task)
-        entry = _history(context, plan)
+        entry = _terminal(context, plan)
         if entry is None:
-            return None
-        if entry["phase"] != "terminal":
             return None
         # Validated terminal history proves process cleanup for every step. An
         # owner that died after persisting it may still have a durable pilot fence.
@@ -147,7 +217,23 @@ def stop(project: str, run: RunRef) -> None:
 
 
 def _run(journal: OfflineCoordinator, plan: Plan, execution: Execution, deadline: float) -> None:
-    control = RunControl()
+    first_spawn = True
+
+    def check_spawn() -> None:
+        nonlocal first_spawn
+        current = journal.receipt(plan.grant.request)
+        if (
+            current.plan != plan
+            or current.stop_status != "none"
+            or interrupted.is_set()
+            or time.monotonic() >= deadline
+            or time.time() >= plan.deadline
+            or (first_spawn and time.time() >= plan.grant.expires_at)
+        ):
+            raise ValueError("Coordinator authorization expired or stopped before spawn")
+        first_spawn = False
+
+    control = RunControl(spawn_check=check_spawn)
     finished = threading.Event()
     interrupted = threading.Event()
 
@@ -191,6 +277,7 @@ def _run(journal: OfflineCoordinator, plan: Plan, execution: Execution, deadline
             control=control,
             request_id=str(plan.grant.request),
             coordinator_run=plan.run,
+            approved=plan.grant.target,
         )
     if control.stop_requested:
         journal.acknowledge_stop(plan)
@@ -228,6 +315,7 @@ def tick(project: str, grant: Grant, *, allow_unknown_cost: bool) -> Receipt:
             if lease is None:
                 raise ValueError("Native execution is busy")
             execution = stack.enter_context(lease)
+            assert_dispatch_allowed(context, plan.run.task.local_id, lease=lease._require_open())
             if _history(context, plan) is not None:
                 raise ValueError("Coordinator request already has native history")
             admission(project, plan.run.task).validate(grant)

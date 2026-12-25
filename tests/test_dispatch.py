@@ -14,7 +14,9 @@ from tests import _bootstrap as _bootstrap
 
 # isort: split
 
+import flowforge_attempts as attempts
 import flowforge_dispatch as native
+import pipeline_runner as runner
 from flowforge_admission import candidate
 from flowforge_coordinator_offline import Grant, OfflineCoordinator
 from flowforge_execution import Execution
@@ -113,6 +115,16 @@ class DispatchTests(ProjectCase):
                 self.tick()
         rows = read_tasks_jsonl(self.queue)
         entry = rows[0]["history"][0]
+        for record, field, invalid in (
+            (entry, "attempt_id", "unrelated"),
+            (entry["steps"][0]["inputs"][0], "digest", "0" * 64),
+            (entry["steps"][-1]["snapshot"], "runner", "codex"),
+        ):
+            original = record[field]
+            record[field] = invalid
+            write_tasks_jsonl(self.queue, rows)
+            self.assertEqual(self.tick().state, "unknown")
+            record[field] = original
         original = entry["platform_run_id"]
         entry["platform_run_id"] = str(uuid4())
         write_tasks_jsonl(self.queue, rows)
@@ -125,6 +137,99 @@ class DispatchTests(ProjectCase):
         write_tasks_jsonl(self.queue, rows)
         self.assertEqual(native.reconcile("one", self.grant.request).state, "succeeded")
         self.assertEqual(len(self.calls.read_text().splitlines()), 3)
+
+    def test_guard_rejected_before_handoff(self):
+        guard = attempts.workspace_guard_path(self.context)
+        guard.parent.mkdir(parents=True, exist_ok=True)
+        guard.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "guard"):
+            self.tick()
+        self.assertEqual(self.tick().state, "not_dispatched")
+        self.assertFalse(self.calls.exists())
+
+    def test_reloaded_selection_rechecked_before_mutation(self):
+        original = Execution.run_task
+
+        def change(lease, *args, **kwargs):
+            rows = read_tasks_jsonl(self.queue)
+            rows[0]["run_steps"] = ["concept"]
+            write_tasks_jsonl(self.queue, rows)
+            return original(lease, *args, **kwargs)
+
+        with patch.object(Execution, "run_task", change):
+            self.assertEqual(self.tick().state, "unknown")
+        self.assertEqual(read_tasks_jsonl(self.queue)[0]["status"], "todo")
+        self.assertFalse(self.calls.exists())
+
+    def test_source_rechecked_after_native_prepare(self):
+        original = runner.prepare_step
+
+        def change(*args, **kwargs):
+            original(*args, **kwargs)
+            self.task(text="replaced after prepare")
+
+        with patch.object(runner, "prepare_step", change):
+            self.assertEqual(self.tick().state, "unknown")
+        self.assertFalse(self.calls.exists())
+
+    def test_deadline_during_prepare_prevents_spawn(self):
+        original = runner.prepare_step
+        with patch.object(native, "time", wraps=time) as clock:
+
+            def expire(*args, **kwargs):
+                original(*args, **kwargs)
+                clock.monotonic.return_value = time.monotonic() + 120
+
+            with patch.object(runner, "prepare_step", expire):
+                self.assertEqual(self.tick().state, "unknown")
+        self.assertFalse(self.calls.exists())
+
+    def test_stop_during_prepare_prevents_spawn(self):
+        original = runner.prepare_step
+
+        def interrupt(*args, **kwargs):
+            original(*args, **kwargs)
+            native.stop("one", native.receipt("one", self.grant.request).plan.run)
+
+        with patch.object(runner, "prepare_step", interrupt):
+            self.assertEqual(self.tick().state, "unknown")
+        self.assertFalse(self.calls.exists())
+
+    def test_repair_interrupted_terminal_writes_only_for_matching_guard(self):
+        with (
+            patch.object(attempts, "_remove_guard"),
+            patch.object(OfflineCoordinator, "reconcile", side_effect=InterruptedError),
+            self.assertRaises(InterruptedError),
+        ):
+            self.tick()
+        rows = read_tasks_jsonl(self.queue)
+        outputs = rows[0].pop("outputs")
+        rows[0]["status"] = "running"
+        write_tasks_jsonl(self.queue, rows)
+        guard = attempts.workspace_guard_path(self.context)
+        original = guard.read_text()
+        guard.write_text(json.dumps({**json.loads(original), "process": None}))
+        self.assertEqual(self.tick().state, "unknown")
+        self.assertEqual(read_tasks_jsonl(self.queue), rows)
+        guard.write_text(original)
+        self.assertEqual(self.tick().state, "succeeded")
+        self.assertFalse(guard.exists())
+        repaired = read_tasks_jsonl(self.queue)[0]
+        self.assertEqual(repaired["status"], "done")
+        self.assertEqual(repaired["outputs"], outputs)
+        self.assertEqual(len(self.calls.read_text().splitlines()), 3)
+
+    def test_reconciliation_leaves_newer_attempt_unchanged(self):
+        with (
+            patch.object(OfflineCoordinator, "reconcile", side_effect=InterruptedError),
+            self.assertRaises(InterruptedError),
+        ):
+            self.tick()
+        rows = read_tasks_jsonl(self.queue)
+        rows[0].update(status="running", attempt_id="newer", execution_request_id=str(uuid4()))
+        write_tasks_jsonl(self.queue, rows)
+        self.assertEqual(self.tick().state, "succeeded")
+        self.assertEqual(read_tasks_jsonl(self.queue), rows)
 
     def test_durable_stop_reaches_live_owner(self):
         (self.workspace / "pause").touch()

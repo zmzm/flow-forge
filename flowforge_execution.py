@@ -33,6 +33,7 @@ from flowforge_storage import (
 )
 
 if TYPE_CHECKING:
+    from flowforge_coordinator_offline import Target
     from flowforge_pool_models import RunRef
     from flowforge_run_workspace import IsolatedRunSpec
 
@@ -246,6 +247,7 @@ class Execution:
         fresh_session: bool = False,
         request_id: str | None = None,
         coordinator_run: RunRef | None = None,
+        approved: Target | None = None,
     ) -> pr.RunResult:
         """Run one task; fresh_session resumes failed work without its old conversation."""
         try:
@@ -286,6 +288,7 @@ class Execution:
             options["request_id"] = request_id
         if coordinator_run is not None:
             options["coordinator_run"] = coordinator_run
+            options["approved"] = approved
         try:
             result = pr.run_selected_task(
                 task_id,

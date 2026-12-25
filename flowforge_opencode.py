@@ -85,7 +85,8 @@ def _process_group_running(proc: subprocess.Popen[str]) -> bool:
 
 
 class RunControl:
-    def __init__(self) -> None:
+    def __init__(self, *, spawn_check: Callable[[], None] | None = None) -> None:
+        self.spawn_check = spawn_check
         self._lock = threading.Lock()
         self.stop_requested = False
         self._active_proc: subprocess.Popen[str] | None = None
@@ -369,6 +370,10 @@ def run_step(
         emit({"kind": "command", "text": command})
         if before_spawn:
             before_spawn()
+        if active.spawn_check:
+            active.spawn_check()
+            if active.stop_requested:
+                raise ValueError("Native dispatch was cancelled during preparation")
         proc = subprocess.Popen(
             cmd,
             cwd=str(cwd),

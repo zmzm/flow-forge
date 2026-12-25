@@ -960,6 +960,24 @@ def record_isolated_no_dispatch(
     )
 
 
+def clear_native_terminal_guard(
+    context: RuntimeContext, record: dict[str, Any], *, lease: ExecutionLocks
+) -> None:
+    """Finish interrupted finalization only for the exact last native process."""
+    ref = AttemptRef(**record["ref"])
+    _check(context, ref, lease)
+    if record.get("run_snapshot") is not None or record["phase"] != "terminal":
+        raise ValueError("Native guard cleanup requires terminal history")
+    if _history(context, ref) != record:
+        raise ValueError("Native evidence changed")
+    guard = _owned_guard(context, ref, record)
+    if guard is not None:
+        last = record["steps"][-1]
+        if guard["step_id"] != last["step_id"] or guard.get("process") != last["process"]:
+            raise ValueError("Conflicting native guard process")
+        _remove_guard(context)
+
+
 def clear_isolated_terminal_guard(
     context: RuntimeContext,
     ref: AttemptRef,
