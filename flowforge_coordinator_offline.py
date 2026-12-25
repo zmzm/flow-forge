@@ -1,4 +1,4 @@
-"""Offline-only coordinator policy; no CLI, production transport, or background loop."""
+"""Shared coordinator journal and policy with an injectable transport."""
 
 from __future__ import annotations
 
@@ -119,14 +119,21 @@ class Grant:
     target: Target
     expires_at: int
     max_seconds: int
-    max_cost_micros: int
+    max_cost_micros: int | None
+    unknown_cost_one_run: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.request, UUID) or not isinstance(self.target, Target):
             raise ValueError("Invalid coordinator grant")
         _uint(self.expires_at, 1)
         _uint(self.max_seconds, 1)
-        _uint(self.max_cost_micros)
+        if type(self.unknown_cost_one_run) is not bool:
+            raise ValueError("Invalid unknown cost consent")
+        if self.unknown_cost_one_run:
+            if self.max_cost_micros is not None:
+                raise ValueError("Unknown cost conflicts with a hard cap")
+        else:
+            _uint(self.max_cost_micros)
 
     def json(self) -> dict:
         return {
@@ -135,23 +142,28 @@ class Grant:
             "expires_at": self.expires_at,
             "max_seconds": self.max_seconds,
             "max_cost_micros": self.max_cost_micros,
+            **({"unknown_cost_one_run": True} if self.unknown_cost_one_run else {}),
         }
 
     @classmethod
     def parse(cls, raw: object) -> Grant:
-        data = _fields(raw, {"request", "target", "expires_at", "max_seconds", "max_cost_micros"})
+        keys = {"request", "target", "expires_at", "max_seconds", "max_cost_micros"}
+        if isinstance(raw, dict) and raw.get("unknown_cost_one_run") is True:
+            keys.add("unknown_cost_one_run")
+        data = _fields(raw, keys)
         return cls(
             _uuid(data["request"]),
             Target.parse(data["target"]),
             data["expires_at"],
             data["max_seconds"],
             data["max_cost_micros"],
+            data.get("unknown_cost_one_run", False),
         )
 
 
 @dataclass(frozen=True)
 class Admission:
-    """Trusted, freshly gathered fixture inputs; queue labels are not authorizations."""
+    """Trusted, freshly gathered inputs; queue labels are not authorizations."""
 
     pool: PoolResult
     target: Target
@@ -169,9 +181,10 @@ class Admission:
             or rows[0].reasons
         ):
             raise ValueError("Coordinator admission not ready or grant changed")
-        if (
-            _uint(self.required_seconds, 1) > grant.max_seconds
-            or _uint(self.required_cost_micros) > grant.max_cost_micros
+        if _uint(self.required_seconds, 1) > grant.max_seconds or (
+            self.required_cost_micros is not None
+            if grant.unknown_cost_one_run
+            else _uint(self.required_cost_micros) > _uint(grant.max_cost_micros)
         ):
             raise ValueError("Coordinator grant caps insufficient")
 
@@ -192,11 +205,11 @@ class Observation:
 
 
 class OfflineTransport(Protocol):
-    """Trusted fixture boundary only; methods must be bounded and not reenter the journal."""
+    """Trusted transport boundary; methods must be bounded and not reenter the journal."""
 
     def submit_once(self, plan: Plan) -> Observation | None: ...
     def lookup(self, plan: Plan) -> Observation | None: ...
-    def request_stop(self, plan: Plan) -> None:
+    def request_stop(self, plan: Plan) -> bool | None:
         """Deliver an idempotent stop for the exact request and RunRef."""
         ...
 
@@ -251,7 +264,7 @@ class _Journal:
 
 
 class OfflineCoordinator:
-    """One trusted private journal for one offline scope, with no background execution."""
+    """One trusted private journal for one scope, with no background execution."""
 
     def __init__(
         self,
@@ -353,6 +366,51 @@ class OfflineCoordinator:
                 journal.paused.discard(project)
             self._save(journal)
 
+    def is_paused(self, project: UUID) -> bool:
+        with self._lock():
+            return project in self._load().paused
+
+    def receipt(self, request: UUID) -> Receipt:
+        """Read one atomic snapshot without waiting behind a slow admission writer."""
+        if self._inspect_root(self.path.parent) != self._root_identity:
+            raise ValueError("Coordinator state directory changed")
+        receipt = self._load().consumed.get(request)
+        if receipt is None:
+            raise ValueError("Unknown coordinator request")
+        return receipt
+
+    def acknowledge_stop(self, plan: Plan) -> None:
+        """The foreground owner has requested cancellation from its RunControl."""
+        with self._lock():
+            journal = self._load()
+            receipt = journal.active
+            if receipt and receipt.plan == plan and receipt.stop_status == "requested":
+                receipt.stop_status = "delivered"
+                self._save(journal)
+
+    def authorize_dispatch(self, plan: Plan, validate: Callable[[], None]) -> bool:
+        """Serialize the live claimant's final admission with pause and stop intents."""
+        with self._lock():
+            journal = self._load()
+            receipt = journal.active
+            if receipt is None or receipt.plan != plan:
+                raise ValueError("Coordinator plan changed")
+            try:
+                allowed = (
+                    plan.run.task.project_id not in journal.paused and receipt.stop_status == "none"
+                )
+                if allowed:
+                    validate()
+                    now = _uint(self.now())
+                    allowed = plan.claimed_at <= now < min(plan.grant.expires_at, plan.deadline)
+            except Exception:
+                receipt.state = "not_dispatched"
+                self._save(journal)
+                raise
+            receipt.state = "running" if allowed else "not_dispatched"
+            self._save(journal)
+            return allowed
+
     def tick(self, grant: Grant) -> Receipt:
         """Consume permission durably before submit; all retries do lookup only."""
         with self._lock():
@@ -414,7 +472,8 @@ class OfflineCoordinator:
             receipt.stop_status = "requested"
             self._save(journal)
         try:
-            self.transport.request_stop(receipt.plan)
+            if self.transport.request_stop(receipt.plan) is False:
+                return
         except Exception:
             # Unknown stop acknowledgement is not proof of process cleanup.
             return
@@ -435,6 +494,8 @@ class OfflineCoordinator:
     def reconcile(self, request: UUID) -> Receipt:
         with self._lock():
             journal = self._load()
+            if request not in journal.consumed:
+                raise ValueError("Unknown coordinator request")
             return self._reconcile(journal, journal.consumed[request])
 
     def stop(self, run: RunRef) -> None:

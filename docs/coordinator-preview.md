@@ -22,7 +22,5 @@ readiness. The positive selection path is currently covered by offline test
 fixtures only. Snapshot inspection is not consistent with concurrent mutation
 across queues and must not be used to authorize dispatch.
 
-There is no tick, persistent claim, pause/stop, model call, or budget enforcement
-in this slice. No queue, files, permissions, or services are changed by
-preview. Wiring a launch path is separate from preview and depends on FP-18
-acceptance, exact-result approval, budget, and durable duplicate prevention.
+Preview stays read-only. The separate [foreground coordinator](coordinator-dispatch.md)
+requires a reviewed proposal and explicit operator approval.

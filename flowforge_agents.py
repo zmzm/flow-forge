@@ -575,8 +575,8 @@ def import_library(
     return {**preview, "applied": True, "backup": str(backup) if backup else None}
 
 
-def jsonc_agents(path: Path) -> dict:
-    """Read just agent declarations; leave OpenCode/MCP configuration untouched."""
+def jsonc_config(path: Path) -> dict:
+    """Decode a native OpenCode configuration without modifying it."""
     text = path.read_text(encoding="utf-8")
     # Preserve quoted strings while removing JSONC comments and trailing commas.
     tokens = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
@@ -589,7 +589,12 @@ def jsonc_agents(path: Path) -> dict:
     value = json.loads(text)
     if not isinstance(value, dict):
         raise ValueError(f"OpenCode configuration must be an object: {path}")
-    result = value.get("agent", {})
+    return value
+
+
+def jsonc_agents(path: Path) -> dict:
+    """Read just agent declarations; leave OpenCode/MCP configuration untouched."""
+    result = jsonc_config(path).get("agent", {})
     if not isinstance(result, dict):
         raise ValueError(f"Invalid agent configuration: {path}")
     return result

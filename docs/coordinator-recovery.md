@@ -1,10 +1,10 @@
 # Recovering an interrupted coordinator cycle
 
-This is a runbook for the **offline coordinator core**, not a production command.
-`flowforge coordinator preview` is read-only. There is no live coordinator
-dispatch, recovery daemon or permission to launch work. A terminal run, a
-user-accepted result, and delivery of that result to Trello are three different
-facts.
+For the [foreground coordinator](coordinator-dispatch.md), inspect the original
+request with `flowforge coordinator status --project NAME --request-id UUID`
+and use `coordinator reconcile` with the same arguments. Preview stays read-only.
+There is no recovery daemon. A terminal run, a user-accepted result and delivery
+of that result to Trello are three different facts.
 
 ## First: contain and preserve
 

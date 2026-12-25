@@ -12,6 +12,7 @@ import os
 import re
 import subprocess as subprocess
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -64,6 +65,8 @@ from flowforge_workflows import normalize_step_configs as normalize_step_configs
 
 if TYPE_CHECKING:
     from flowforge_config import RuntimeContext
+    from flowforge_coordinator_offline import Target
+    from flowforge_pool_models import RunRef
     from flowforge_storage import ExecutionLocks
 
 PROJECT_DIR = (
@@ -582,11 +585,15 @@ class _OpenCodeAdmission:
         lease: ExecutionLocks,
         request: RunnerRequest,
         presentation: dict[str, str | None],
+        coordinator_run: RunRef | None = None,
+        check_approval: Callable[[], None] | None = None,
     ) -> None:
         self.context = context
         self.lease = lease
         self.request = request
         self.presentation = presentation
+        self.coordinator_run = coordinator_run
+        self.check_approval = check_approval
         self.prepared = False
         self.sequence = 0
         self.session_id: str | None = None
@@ -599,8 +606,16 @@ class _OpenCodeAdmission:
             != self.request.snapshot.digest
         ):
             raise ValueError("OpenCode snapshot changed before dispatch")
-        prepare_step(self.context, self.request, lease=self.lease, presentation=self.presentation)
+        prepare_step(
+            self.context,
+            self.request,
+            lease=self.lease,
+            presentation=self.presentation,
+            coordinator_run=self.coordinator_run,
+        )
         self.prepared = True
+        if self.check_approval:
+            self.check_approval()
 
     def spawn(self, proc: subprocess.Popen[str], identity: str | None) -> None:
         if identity is None:
@@ -752,6 +767,8 @@ def run_selected_task(
     *,
     fresh_session: bool = False,
     request_id: str | None = None,
+    coordinator_run: RunRef | None = None,
+    approved: Target | None = None,
     lease: Any = None,
     runner_factory: Any = None,
     dispatch_step: Any = None,
@@ -814,6 +831,14 @@ def run_selected_task(
         or (step.get("snapshot") is not None and step["snapshot"].requires)
         for step in steps
     )
+    if coordinator_run is not None and (
+        typed_route
+        or lease is None
+        or not request_id
+        or approved is None
+        or approved.task != coordinator_run.task
+    ):
+        raise ValueError("Coordinator requires a leased native OpenCode request")
     if typed_route and lease is None:
         raise ValueError("Mixed runner pipelines require an Execution lease")
     if typed_route and dispatch_step is None:
@@ -871,6 +896,36 @@ def run_selected_task(
         f"Task {selected_id}, attempt {run_id}\nSession strategy: {session_strategy}\n",
         encoding="utf-8",
     )
+
+    original_row = dict(task) if approved else None
+
+    def check_approval(*, initial: bool = False) -> None:
+        from flowforge_admission import validate_pipeline
+
+        assert approved is not None
+        rows = read_tasks_jsonl(tasks_file)
+        index = find_task_index(rows, selected_id)
+        if index is None:
+            raise ValueError("Approved task disappeared")
+        current = rows[index]
+        if initial and current != task:
+            raise ValueError("Approved task changed during selection")
+        if not initial and (
+            current.get("attempt_id") != run_id or current.get("execution_request_id") != request_id
+        ):
+            raise ValueError("Approved native attempt changed")
+        validate_pipeline(
+            context,
+            approved,
+            current,
+            steps,
+            initial=initial,
+            injected=Path(environment["OPENCODE_CONFIG_DIR"]),
+            first_row=original_row if not initial and step_index == 0 else None,
+        )
+
+    if approved is not None:
+        check_approval(initial=True)
     task["status"] = "running"
     _persist_task_update(
         tasks_file,
@@ -1197,6 +1252,8 @@ def run_selected_task(
                         "session_strategy": session_strategy,
                         "previous_session_id": previous_session_id if fresh_session else None,
                     },
+                    coordinator_run,
+                    check_approval if approved is not None else None,
                 )
                 legacy_control = control or RunControl()
             rc, step_output, sid, step_timed_out = run_opencode_step_stream(

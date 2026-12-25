@@ -605,6 +605,7 @@ def prepare_step(
     lease: ExecutionLocks,
     presentation: Mapping[str, str | None] | None = None,
     isolated_snapshot: dict[str, Any] | None = None,
+    coordinator_run: RunRef | None = None,
 ) -> None:
     """Reserve globally, seal history and fsync intent; normal return permits start.
 
@@ -612,6 +613,18 @@ def prepare_step(
     lost response must block, even if the previous caller never recorded spawn.
     """
     _check(context, request.ref, lease)
+    if coordinator_run is not None:
+        rows = read_tasks_jsonl(context.tasks_file)
+        refs = [
+            row.get("platform_task_ref") for row in rows if row.get("id") == request.ref.task_id
+        ]
+        if (
+            isolated_snapshot is not None
+            or not request.ref.request_id
+            or refs != [coordinator_run.task.to_json()]
+            or coordinator_run.task.local_id != request.ref.task_id
+        ):
+            raise ValueError("Coordinator run does not match the native task")
     if not request.step_id or not request.snapshot.digest:
         raise ValueError("A sealed step snapshot is required")
     for artifact in request.inputs:
@@ -626,6 +639,10 @@ def prepare_step(
         if len(matching) != 1:
             raise ValueError("Duplicate runner history")
         record = matching[0]
+        if coordinator_run is not None and record.get("platform_run_id") != str(
+            coordinator_run.run_id
+        ):
+            raise ValueError("Coordinator run changed between steps")
         if record.get("run_snapshot") != isolated_snapshot:
             raise ValueError("Run snapshot changed between steps")
         if record["phase"] not in {"prepared", "active"}:
@@ -643,6 +660,8 @@ def prepare_step(
         platform_run_id = (
             str(RunRef.from_json(isolated_snapshot["run"]).run_id)
             if isolated_snapshot is not None
+            else str(coordinator_run.run_id)
+            if coordinator_run is not None
             else _new_platform_run_id(context, request.ref.task_id)
         )
         record = {
@@ -939,6 +958,24 @@ def record_isolated_no_dispatch(
             "status": "failed",
         },
     )
+
+
+def clear_native_terminal_guard(
+    context: RuntimeContext, record: dict[str, Any], *, lease: ExecutionLocks
+) -> None:
+    """Finish interrupted finalization only for the exact last native process."""
+    ref = AttemptRef(**record["ref"])
+    _check(context, ref, lease)
+    if record.get("run_snapshot") is not None or record["phase"] != "terminal":
+        raise ValueError("Native guard cleanup requires terminal history")
+    if _history(context, ref) != record:
+        raise ValueError("Native evidence changed")
+    guard = _owned_guard(context, ref, record)
+    if guard is not None:
+        last = record["steps"][-1]
+        if guard["step_id"] != last["step_id"] or guard.get("process") != last["process"]:
+            raise ValueError("Conflicting native guard process")
+        _remove_guard(context)
 
 
 def clear_isolated_terminal_guard(
