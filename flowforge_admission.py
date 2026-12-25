@@ -64,8 +64,11 @@ def _injected(context: RuntimeContext, directory: Path | None) -> dict[str, str]
             continue
         if not path.is_file():
             raise ValueError("Invalid prepared OpenCode file")
-        data = path.read_bytes().replace(os.fsencode(directory), b"{{run_config}}")
-        result[str(path.relative_to(directory))] = hashlib.sha256(data).hexdigest()
+        # Keep real substitutions distinct from any literal placeholder in the file.
+        chunks = path.read_bytes().split(os.fsencode(directory))
+        result[str(path.relative_to(directory))] = _digest(
+            [hashlib.sha256(chunk).hexdigest() for chunk in chunks]
+        )
     return result
 
 
@@ -88,6 +91,7 @@ def _native_inputs(context: RuntimeContext) -> dict[str, str]:
             raise ValueError("Linked OpenCode configuration is unsupported")
         paths.extend(base / name for name in ("opencode.json", "opencode.jsonc", "AGENTS.md"))
     paths.append(user_config / "opencode/config.json")
+    settings = {path for path in paths[1:] if path.suffix in {".json", ".jsonc"}}
     # Only native instruction trees and the same library subtrees copied by
     # prepare_opencode. Avoid caches, credentials and installed dependencies.
     roots = list(native_dirs)
@@ -121,9 +125,11 @@ def _native_inputs(context: RuntimeContext) -> dict[str, str]:
             if path.suffix not in {".md", ".json", ".jsonc"} or path == paths[0]:
                 continue
             text = agents.transformed(context, content.decode("utf-8"))
-            if path.name in {"opencode.json", "opencode.jsonc", "config.json"}:
-                definitions = agents.jsonc_agents(path)
-                text += "\n" + agents.transformed(context, json.dumps(definitions))
+            if path in settings:
+                # Match prepare_opencode's decoded JSON and path mapping semantics.
+                definitions = agents.jsonc_config(path)
+                decoded = json.loads(agents.transformed(context, json.dumps(definitions)))
+                text = json.dumps(decoded, ensure_ascii=False)
             if path.suffix == ".md":
                 text = agents._relocate_file_references(text, path, context.workspace)
             for ref in agents.FILE_REF.findall(text):
