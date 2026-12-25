@@ -7,6 +7,7 @@ import signal
 import threading
 import time
 from contextlib import ExitStack
+from dataclasses import dataclass
 from uuid import UUID
 
 from flowforge_admission import admission
@@ -192,12 +193,40 @@ def initialize() -> None:
     _journal(_Native(""), create=True)
 
 
+@dataclass(frozen=True)
+class PauseSnapshot:
+    registration: str
+    context: RuntimeContext
+    binding: IdentityBinding
+    paused: bool
+
+
+def pause_snapshot(project: str) -> PauseSnapshot:
+    context, binding = _scope(project)
+    paused = _journal(_Native(project)).is_paused(binding.project_id)
+    return PauseSnapshot(project, context, binding, paused)
+
+
+def confirm_pause(snapshot: PauseSnapshot) -> bool:
+    """Apply only the decision offered for this verified pool identity."""
+    project = snapshot.registration
+    journal = _journal(_Native(project))
+    pinned = snapshot.binding.project_id
+    target = not snapshot.paused
+    current = journal.is_paused(pinned)
+    if _scope(project) != (snapshot.context, snapshot.binding):
+        raise ValueError("Coordinator project identity changed")
+    if current != target:
+        journal.pause(pinned, target)
+    return journal.is_paused(pinned)
+
+
 def set_paused(project: str, paused: bool) -> None:
     _journal(_Native(project)).pause(_scope(project)[1].project_id, paused)
 
 
 def is_paused(project: str) -> bool:
-    return _journal(_Native(project)).is_paused(_scope(project)[1].project_id)
+    return pause_snapshot(project).paused
 
 
 def receipt(project: str, request: UUID) -> Receipt:
