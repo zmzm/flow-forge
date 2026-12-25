@@ -9,9 +9,10 @@ from tests import _bootstrap as _bootstrap
 
 # isort: split
 
-from flowforge_admission import admission, candidate
+from flowforge_admission import admission, candidate, validate_pipeline
 from flowforge_pool_models import Dependency, DependencySelector, TaskRef
 from flowforge_storage import acquire_execution, atomic_json, read_tasks_jsonl, write_tasks_jsonl
+from pipeline_runner import build_pipeline_steps
 from tests.support.projects import ProjectCase
 
 
@@ -117,6 +118,39 @@ class AdmissionTests(ProjectCase):
         before = {p: p.read_bytes() for p in self.base.rglob("*") if p.is_file()}
         self.assertNotEqual(changed.profile_digest, self.refresh().target.readiness.profile_digest)
         self.assertEqual(before, {p: p.read_bytes() for p in self.base.rglob("*") if p.is_file()})
+
+    def test_selected_pipeline_bound_before_mutation_and_at_spawn(self):
+        grant = self.refresh().target
+        steps = build_pipeline_steps(task=self.row, task_file=self.document, context=self.context)
+        validate_pipeline(self.context, grant, self.row, steps, initial=True)
+        running = dict(self.row, status="running")
+        validate_pipeline(self.context, grant, running, steps, initial=False)
+        for actual in [steps[1:], [dict(steps[0], model="other"), *steps[1:]]]:
+            with self.assertRaisesRegex(ValueError, "pipeline"):
+                validate_pipeline(self.context, grant, running, actual, initial=False)
+        with self.assertRaisesRegex(ValueError, "complete workflow"):
+            validate_pipeline(
+                self.context, grant, dict(running, run_steps=["execution"]), steps, initial=False
+            )
+        self.document.write_text("changed")
+        with self.assertRaisesRegex(ValueError, "stale"):
+            validate_pipeline(self.context, grant, running, steps, initial=False)
+
+    def test_external_prompt_cannot_supply_unbound_instructions(self):
+        external = self.base / "outside.md"
+        external.write_text("external instructions")
+        definition = self.library / "agents/concept-plan.md"
+        with definition.open("a") as out:
+            out.write("{file:" + str(external) + "}")
+        with self.assertRaisesRegex(ValueError, "outside verified"):
+            self.refresh()
+        resource = self.library / "resources/inside.md"
+        resource.parent.mkdir(exist_ok=True)
+        resource.write_text("first")
+        definition.write_text(definition.read_text().replace(str(external), str(resource)))
+        before = self.refresh().target
+        resource.write_text("second")
+        self.assertNotEqual(before, self.refresh().target)
 
     def test_trello_and_dependencies_cannot_use_native_preflight(self):
         self.row["trello_binding"] = {}

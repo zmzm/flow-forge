@@ -9,6 +9,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import flowforge_agents as agents
 import pipeline_runner as runner
 from flowforge_config import RuntimeContext
 from flowforge_coordinator import recommend
@@ -87,16 +88,38 @@ def _native_inputs(context: RuntimeContext) -> dict[str, str]:
                 paths.extend(Path(parent) / d for d in directories)
                 paths.extend(Path(parent) / f for f in files if library or f.endswith(".md"))
     result = {}
+    references: set[Path] = set()
     for path in paths:
         if path.is_symlink():
             raise ValueError("Linked OpenCode configuration is unsupported")
         if path.is_file():
-            result[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+            content = path.read_bytes()
+            result[str(path)] = hashlib.sha256(content).hexdigest()
+            if path.suffix not in {".md", ".json", ".jsonc"} or b"{file:" not in content:
+                continue
+            text = agents.transformed(context, content.decode("utf-8"))
+            if path.suffix == ".md":
+                text = agents._relocate_file_references(text, path, context.workspace)
+            for ref in agents.FILE_REF.findall(text):
+                references.add((path.parent / Path(ref).expanduser()).resolve())
+    # Never open arbitrary external files on the authority of an agent prompt.
+    if any(str(ref) not in result for ref in references):
+        raise ValueError("OpenCode file reference outside verified inputs")
     return result
 
 
-def _target(context: RuntimeContext, task: TaskRef, row: dict) -> Target:
-    if row.get("status") != "todo" or row.get("run_steps"):
+def _target(
+    context: RuntimeContext,
+    task: TaskRef,
+    row: dict,
+    *,
+    claimed_scope: str | None = None,
+    selected: list[dict] | None = None,
+) -> Target:
+    expected_status = "running" if claimed_scope is not None else "todo"
+    if row.get("platform_task_ref") != task.to_json() or row.get("id") != task.local_id:
+        raise ValueError("Coordinator task identity changed")
+    if row.get("status") != expected_status or row.get("run_steps"):
         raise ValueError("Coordinator requires a todo task with its complete workflow")
     decoded = decode_task_platform_policy(row)
     policy = TaskPolicy.from_json(decoded.pool)
@@ -127,21 +150,26 @@ def _target(context: RuntimeContext, task: TaskRef, row: dict) -> Target:
         for step in steps
     ):
         raise ValueError("Unverified OpenCode instructions or configuration")
-    report = preflight(context, task.local_id, comprehensive=False)
-    if not report["ok"]:
-        raise ValueError("Coordinator preflight failed: " + "; ".join(report["issues"]))
+    if selected is not None and steps != selected:
+        raise ValueError("Selected pipeline changed after approval")
+    if claimed_scope is None:
+        report = preflight(context, task.local_id, comprehensive=False)
+        if not report["ok"]:
+            raise ValueError("Coordinator preflight failed: " + "; ".join(report["issues"]))
     profile = profile_binding(context, row)
     # The operator grants the complete task document as scope and criteria. Queue
     # extras cannot independently certify either readiness or acceptance.
     readiness = ReadinessEvidence(
-        _digest([context.public(), _revision(context.workspace), task.to_json(), row]),
+        # A running task has native progress fields and can legitimately edit its worktree.
+        claimed_scope
+        or _digest([context.public(), _revision(context.workspace), task.to_json(), row]),
         _digest([source_digest, policy.to_json()]),
         _digest(
             [
                 profile,
                 context.steps(row),
                 # Pipeline fingerprints chain each preceding step and its inputs.
-                steps[-1]["fingerprint"],
+                [step["fingerprint"] for step in steps],
                 context.agent_paths,
                 _native_inputs(context),
             ]
@@ -149,6 +177,21 @@ def _target(context: RuntimeContext, task: TaskRef, row: dict) -> Target:
         "valid",
     )
     return Target(task, policy.revision, source_digest, profile["profile"]["profile_id"], readiness)
+
+
+def validate_pipeline(
+    context: RuntimeContext, target: Target, row: dict, steps: list[dict], *, initial: bool
+) -> None:
+    """Fence the actual selected command inputs before mutation and every native spawn."""
+    actual = _target(
+        context,
+        target.task,
+        row,
+        selected=steps,
+        claimed_scope=None if initial else target.readiness.scope_digest,
+    )
+    if actual != target:
+        raise ValueError("Native pipeline differs from coordinator approval")
 
 
 def _read(project: str, task_id: str, expected: TaskRef | None) -> Admission:
