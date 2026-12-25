@@ -60,3 +60,42 @@ journal with a fresh transport, then loses the result-comment response. It check
 both marker present and marker absent: neither branch repeats execution or
 comments. This demonstrates the local state transitions, **not** a production
 restart, live Trello delivery, process cleanup or a provider spend limit.
+
+## Linux drill with the installed OpenCode binary
+
+Use an installed, trusted OpenCode binary and a Python interpreter with the
+repository on its import path. Run from a checkout outside /tmp. Bubblewrap
+gives the drill a private network namespace with loopback, a private PID
+namespace, a read-only host filesystem and a temporary /tmp for the project,
+state, home and shared lock paths. It requires unprivileged user namespaces.
+
+```sh
+bwrap --unshare-net --unshare-pid --die-with-parent --ro-bind / / --proc /proc --dev /dev --tmpfs /tmp --setenv PYTHONPATH . --setenv PYTHONDONTWRITEBYTECODE 1 python scripts/native_recovery.py
+```
+
+The drill starts a single-step registered project with a local streaming
+model response. Once native session evidence is visible, a separate caller
+requests an exact stop. Only the test process injects a crash. It exits after
+native completion and before coordinator reconciliation, discarding the reply.
+A fresh CLI process recovers the original run. Repeating the approved tick must
+return the same cancelled run with one terminal attempt, an unchanged queue
+and no remaining OpenCode process group. If the owner exits before writing
+terminal evidence, the outcome may remain unknown. Do not retry automatically.
+
+### Pentagon observations, 2026-12-25
+
+OpenCode 1.19.6 completed the network-isolated drill on the FP-09 branch.
+The recovered cancellation had the original request, run, attempt and
+session. Exactly one process was launched. This exercises the actual binary
+and local transport. It measures no provider billing.
+
+The separate [FP-11 card](https://trello.com/c/tj6sdItR) received one
+progress comment through the connected Trello account. A disposable delivery
+journal recorded the intent before the write. The sender discarded its reply.
+A fresh process used the card and comment data read back from Trello to match
+the expected author, exact text and delivery marker. Two reconciliation passes
+returned the same acknowledged action, `6b2e7ae219342cc51b963478`. Only one
+matching comment existed. No acceptance or Done transition was synthesized.
+This checks the reconciliation logic using connector snapshots. The native
+Trello HTTP client and publication of an accepted result still require a
+separate end-to-end check.
