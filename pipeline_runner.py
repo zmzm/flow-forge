@@ -897,6 +897,8 @@ def run_selected_task(
         encoding="utf-8",
     )
 
+    original_row = dict(task) if approved else None
+
     def check_approval(*, initial: bool = False) -> None:
         from flowforge_admission import validate_pipeline
 
@@ -912,7 +914,15 @@ def run_selected_task(
             current.get("attempt_id") != run_id or current.get("execution_request_id") != request_id
         ):
             raise ValueError("Approved native attempt changed")
-        validate_pipeline(context, approved, current, steps, initial=initial)
+        validate_pipeline(
+            context,
+            approved,
+            current,
+            steps,
+            initial=initial,
+            injected=Path(environment["OPENCODE_CONFIG_DIR"]),
+            first_row=original_row if not initial and step_index == 0 else None,
+        )
 
     if approved is not None:
         check_approval(initial=True)

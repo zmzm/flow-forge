@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import flowforge_agents as agents
@@ -44,6 +45,28 @@ def _revision(workspace: Path) -> str:
         return _git(workspace, "rev-parse", "--verify", "HEAD")
     except subprocess.SubprocessError as error:
         raise ValueError("Coordinator requires a Git workspace with a known revision") from error
+
+
+def _injected(context: RuntimeContext, directory: Path | None) -> dict[str, str]:
+    """Compare the exact generated agent files, independent of the run directory name."""
+    if directory is None:
+        with tempfile.TemporaryDirectory(prefix="flowforge-grant-") as temp:
+            path = Path(temp).resolve()
+            agents.prepare_opencode(context, path)
+            return _injected(context, path)
+    if directory.resolve() != directory or not directory.is_dir():
+        raise ValueError("Invalid prepared OpenCode directory")
+    result = {}
+    for path in directory.rglob("*"):
+        if path.is_symlink():
+            raise ValueError("Linked prepared OpenCode configuration")
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            raise ValueError("Invalid prepared OpenCode file")
+        data = path.read_bytes().replace(os.fsencode(directory), b"{{run_config}}")
+        result[str(path.relative_to(directory))] = hashlib.sha256(data).hexdigest()
+    return result
 
 
 def _native_inputs(context: RuntimeContext) -> dict[str, str]:
@@ -95,9 +118,12 @@ def _native_inputs(context: RuntimeContext) -> dict[str, str]:
         if path.is_file():
             content = path.read_bytes()
             result[str(path)] = hashlib.sha256(content).hexdigest()
-            if path.suffix not in {".md", ".json", ".jsonc"} or b"{file:" not in content:
+            if path.suffix not in {".md", ".json", ".jsonc"} or path == paths[0]:
                 continue
             text = agents.transformed(context, content.decode("utf-8"))
+            if path.name in {"opencode.json", "opencode.jsonc", "config.json"}:
+                definitions = agents.jsonc_agents(path)
+                text += "\n" + agents.transformed(context, json.dumps(definitions))
             if path.suffix == ".md":
                 text = agents._relocate_file_references(text, path, context.workspace)
             for ref in agents.FILE_REF.findall(text):
@@ -115,6 +141,8 @@ def _target(
     *,
     claimed_scope: str | None = None,
     selected: list[dict] | None = None,
+    injected: Path | None = None,
+    first_row: dict | None = None,
 ) -> Target:
     expected_status = "running" if claimed_scope is not None else "todo"
     if row.get("platform_task_ref") != task.to_json() or row.get("id") != task.local_id:
@@ -162,7 +190,10 @@ def _target(
     readiness = ReadinessEvidence(
         # A running task has native progress fields and can legitimately edit its worktree.
         claimed_scope
-        or _digest([context.public(), _revision(context.workspace), task.to_json(), row]),
+        if claimed_scope is not None and first_row is None
+        else _digest(
+            [context.public(), _revision(context.workspace), task.to_json(), first_row or row]
+        ),
         _digest([source_digest, policy.to_json()]),
         _digest(
             [
@@ -172,6 +203,7 @@ def _target(
                 [step["fingerprint"] for step in steps],
                 context.agent_paths,
                 _native_inputs(context),
+                _injected(context, injected),
             ]
         ),
         "valid",
@@ -180,7 +212,14 @@ def _target(
 
 
 def validate_pipeline(
-    context: RuntimeContext, target: Target, row: dict, steps: list[dict], *, initial: bool
+    context: RuntimeContext,
+    target: Target,
+    row: dict,
+    steps: list[dict],
+    *,
+    initial: bool,
+    injected: Path | None = None,
+    first_row: dict | None = None,
 ) -> None:
     """Fence the actual selected command inputs before mutation and every native spawn."""
     actual = _target(
@@ -189,6 +228,8 @@ def validate_pipeline(
         row,
         selected=steps,
         claimed_scope=None if initial else target.readiness.scope_digest,
+        injected=injected,
+        first_row=first_row,
     )
     if actual != target:
         raise ValueError("Native pipeline differs from coordinator approval")

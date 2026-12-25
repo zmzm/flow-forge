@@ -172,6 +172,29 @@ class DispatchTests(ProjectCase):
             self.assertEqual(self.tick().state, "unknown")
         self.assertFalse(self.calls.exists())
 
+    def test_prepared_environment_is_bound_at_spawn(self):
+        original = runner.prepare_step
+
+        def change(*args, **kwargs):
+            original(*args, **kwargs)
+            staged = next(self.context.runs_dir.glob("*.opencode/agents/concept-plan.md"))
+            staged.write_text("changed prompt")
+
+        with patch.object(runner, "prepare_step", change):
+            self.assertEqual(self.tick().state, "unknown")
+        self.assertFalse(self.calls.exists())
+
+    def test_first_spawn_rechecks_workspace_after_prepare(self):
+        original = runner.prepare_step
+
+        def change(*args, **kwargs):
+            original(*args, **kwargs)
+            (self.workspace / "unapproved").touch()
+
+        with patch.object(runner, "prepare_step", change):
+            self.assertEqual(self.tick().state, "unknown")
+        self.assertFalse(self.calls.exists())
+
     def test_deadline_during_prepare_prevents_spawn(self):
         original = runner.prepare_step
         with patch.object(native, "time", wraps=time) as clock:

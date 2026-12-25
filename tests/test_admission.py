@@ -136,6 +136,16 @@ class AdmissionTests(ProjectCase):
         with self.assertRaisesRegex(ValueError, "stale"):
             validate_pipeline(self.context, grant, running, steps, initial=False)
 
+    def test_decoded_json_reference_requires_verified_target(self):
+        external = self.base / "outside.md"
+        external.write_text("external instructions")
+        config = self.workspace / "opencode.json"
+        config.write_text('{"agent":{"extra":{"prompt":"\\u007bfile:' + str(external) + '}"}}}')
+        self.git("add", "opencode.json")
+        self.git("commit", "-qm", "add external instruction")
+        with self.assertRaisesRegex(ValueError, "outside verified"):
+            self.refresh()
+
     def test_external_prompt_cannot_supply_unbound_instructions(self):
         external = self.base / "outside.md"
         external.write_text("external instructions")
