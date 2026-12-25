@@ -64,6 +64,7 @@ from flowforge_workflows import normalize_step_configs as normalize_step_configs
 
 if TYPE_CHECKING:
     from flowforge_config import RuntimeContext
+    from flowforge_pool_models import RunRef
     from flowforge_storage import ExecutionLocks
 
 PROJECT_DIR = (
@@ -582,11 +583,13 @@ class _OpenCodeAdmission:
         lease: ExecutionLocks,
         request: RunnerRequest,
         presentation: dict[str, str | None],
+        coordinator_run: RunRef | None = None,
     ) -> None:
         self.context = context
         self.lease = lease
         self.request = request
         self.presentation = presentation
+        self.coordinator_run = coordinator_run
         self.prepared = False
         self.sequence = 0
         self.session_id: str | None = None
@@ -599,7 +602,13 @@ class _OpenCodeAdmission:
             != self.request.snapshot.digest
         ):
             raise ValueError("OpenCode snapshot changed before dispatch")
-        prepare_step(self.context, self.request, lease=self.lease, presentation=self.presentation)
+        prepare_step(
+            self.context,
+            self.request,
+            lease=self.lease,
+            presentation=self.presentation,
+            coordinator_run=self.coordinator_run,
+        )
         self.prepared = True
 
     def spawn(self, proc: subprocess.Popen[str], identity: str | None) -> None:
@@ -752,6 +761,7 @@ def run_selected_task(
     *,
     fresh_session: bool = False,
     request_id: str | None = None,
+    coordinator_run: RunRef | None = None,
     lease: Any = None,
     runner_factory: Any = None,
     dispatch_step: Any = None,
@@ -814,6 +824,8 @@ def run_selected_task(
         or (step.get("snapshot") is not None and step["snapshot"].requires)
         for step in steps
     )
+    if coordinator_run is not None and (typed_route or lease is None or not request_id):
+        raise ValueError("Coordinator requires a leased native OpenCode request")
     if typed_route and lease is None:
         raise ValueError("Mixed runner pipelines require an Execution lease")
     if typed_route and dispatch_step is None:
@@ -1197,6 +1209,7 @@ def run_selected_task(
                         "session_strategy": session_strategy,
                         "previous_session_id": previous_session_id if fresh_session else None,
                     },
+                    coordinator_run,
                 )
                 legacy_control = control or RunControl()
             rc, step_output, sid, step_timed_out = run_opencode_step_stream(

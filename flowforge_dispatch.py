@@ -1,0 +1,246 @@
+"""One foreground, operator-approved native dispatch with durable reconciliation."""
+
+from __future__ import annotations
+
+import json
+import signal
+import threading
+import time
+from contextlib import ExitStack
+from uuid import UUID
+
+from flowforge_admission import admission
+from flowforge_attempts import validated_runner_records
+from flowforge_config import RuntimeContext, state_home
+from flowforge_coordinator_offline import Grant, Observation, OfflineCoordinator, Plan, Receipt
+from flowforge_execution import Execution
+from flowforge_isolated import _reservation_root
+from flowforge_opencode import RunControl
+from flowforge_pool_identity import read_registration_views
+from flowforge_pool_models import IdentityBinding, RunRef, TaskRef
+from flowforge_run_workspace import PilotReservation
+from flowforge_storage import read_tasks_jsonl, validate_queue
+
+
+def _scope(project: str, task: TaskRef | None = None) -> tuple[RuntimeContext, IdentityBinding]:
+    view = next((v for v in read_registration_views() if v.registration == project), None)
+    if view is None or view.error_reason or view.binding is None or view.context is None:
+        raise ValueError("Coordinator requires a registered pool project")
+    if task and view.binding.task_ref(task.local_id) != task:
+        raise ValueError("Coordinator task identity changed")
+    if any(
+        path.resolve().is_relative_to(view.context.workspace)
+        for path in (state_home() / "coordinator-v1", _reservation_root())
+    ):
+        raise ValueError("Coordinator state must be outside the workspace")
+    return view.context, view.binding
+
+
+def _owner(plan: Plan) -> dict[str, str]:
+    return {
+        **plan.run.task.to_json(),
+        "coordinator_run": str(plan.run.run_id),
+        "request_id": str(plan.grant.request),
+    }
+
+
+def _history(context: RuntimeContext, plan: Plan) -> dict | None:
+    rows = read_tasks_jsonl(context.tasks_file)
+    validate_queue(rows)
+    task = plan.run.task
+    if [r.get("platform_task_ref") for r in rows if r["id"] == task.local_id] != [task.to_json()]:
+        raise ValueError("Coordinator task identity changed")
+    request, run = str(plan.grant.request), str(plan.run.run_id)
+    matches = [
+        (key, entry)
+        for key, entry in validated_runner_records(context, rows)
+        if entry["ref"]["request_id"] == request or entry.get("platform_run_id") == run
+    ]
+    if not matches:
+        return None
+    key, entry = matches[0]
+    if (
+        len(matches) != 1
+        or key != task.local_id
+        or entry.get("platform_run_id") != run
+        or entry["ref"]["request_id"] != request
+        or entry.get("request_id") != request
+        or entry.get("run_snapshot") is not None
+    ):
+        raise ValueError("Conflicting coordinator attempt history")
+    return entry
+
+
+class _Native:
+    def __init__(self, project: str) -> None:
+        self.project = project
+        self.handoff: Plan | None = None
+
+    def submit_once(self, plan: Plan) -> Observation | None:
+        # Only the process winning the durable claim receives this in-memory handoff.
+        self.handoff = plan
+        return None
+
+    def request_stop(self, plan: Plan) -> bool:
+        # Keep the durable intent pending until the live owner observes it.
+        return False
+
+    def lookup(self, plan: Plan) -> Observation | None:
+        context, _ = _scope(self.project, plan.run.task)
+        entry = _history(context, plan)
+        if entry is None:
+            return None
+        if entry["phase"] != "terminal":
+            return None
+        # Validated terminal history proves process cleanup for every step. An
+        # owner that died after persisting it may still have a durable pilot fence.
+        path = _reservation_root() / "reservation.json"
+        if path.exists():
+            stored = json.loads(path.read_text())
+            if stored.get("coordinator_run") == str(plan.run.run_id):
+                PilotReservation.acquire(
+                    _reservation_root(), owner=_owner(plan), reconcile=True
+                ).release("terminal")
+        outcome = entry["outcome"]
+        return Observation(
+            plan.grant.request, plan.run, "failed" if outcome == "timed_out" else outcome
+        )
+
+
+def _journal(transport: _Native, *, create: bool = False) -> OfflineCoordinator:
+    constructor = OfflineCoordinator.create if create else OfflineCoordinator
+    return constructor(
+        state_home() / "coordinator-v1",
+        transport,
+        lambda task: admission(transport.project, task),
+        lambda: int(time.time()),
+    )
+
+
+def initialize() -> None:
+    state_home().mkdir(mode=0o700, parents=True, exist_ok=True)
+    _journal(_Native(""), create=True)
+
+
+def set_paused(project: str, paused: bool) -> None:
+    _journal(_Native(project)).pause(_scope(project)[1].project_id, paused)
+
+
+def is_paused(project: str) -> bool:
+    return _journal(_Native(project)).is_paused(_scope(project)[1].project_id)
+
+
+def receipt(project: str, request: UUID) -> Receipt:
+    current = _journal(_Native(project)).receipt(request)
+    _scope(project, current.plan.run.task)
+    return current
+
+
+def reconcile(project: str, request: UUID) -> Receipt:
+    receipt(project, request)
+    return _journal(_Native(project)).reconcile(request)
+
+
+def stop(project: str, run: RunRef) -> None:
+    _scope(project, run.task)
+    _journal(_Native(project)).stop(run)
+
+
+def _run(journal: OfflineCoordinator, plan: Plan, execution: Execution, deadline: float) -> None:
+    control = RunControl()
+    finished = threading.Event()
+    interrupted = threading.Event()
+
+    def monitor() -> None:
+        while not finished.is_set():
+            remaining = deadline - time.monotonic()
+            try:
+                current = journal.receipt(plan.grant.request)
+                if (
+                    remaining <= 0
+                    or interrupted.is_set()
+                    or time.time() >= plan.deadline
+                    or current.plan != plan
+                    or current.stop_status != "none"
+                ):
+                    break
+            except Exception:
+                break  # Lost coordinator authority must stop work.
+            finished.wait(min(remaining, 0.1))
+        if not finished.is_set():
+            control.request_stop()
+
+    # A slow filesystem read must not defer monotonic cancellation.
+    timer = threading.Timer(
+        min(threading.TIMEOUT_MAX, max(0, deadline - time.monotonic())), control.request_stop
+    )
+    timer.daemon = True
+    monitor_thread = threading.Thread(target=monitor, daemon=True)
+    with ExitStack() as cleanup:
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                old = signal.signal(sig, lambda *_: interrupted.set())
+                cleanup.callback(signal.signal, sig, old)
+        timer.start()
+        cleanup.callback(timer.cancel)
+        monitor_thread.start()
+        cleanup.callback(monitor_thread.join)
+        cleanup.callback(finished.set)
+        execution.run_task(
+            plan.run.task.local_id,
+            control=control,
+            request_id=str(plan.grant.request),
+            coordinator_run=plan.run,
+        )
+    if control.stop_requested:
+        journal.acknowledge_stop(plan)
+
+
+def tick(project: str, grant: Grant, *, allow_unknown_cost: bool) -> Receipt:
+    if (
+        allow_unknown_cost is not True
+        or not grant.unknown_cost_one_run
+        or grant.max_cost_micros is not None
+    ):
+        raise ValueError("budget_unenforceable: explicit unknown cost consent required")
+    _scope(project, grant.target.task)
+    transport = _Native(project)
+    journal = _journal(transport)
+    started = time.monotonic()
+    current = journal.tick(grant)
+    plan = transport.handoff
+    if plan is None:
+        return current
+
+    with ExitStack() as stack:
+        execution: Execution | None = None
+        release = "terminal"
+        deadline = min(
+            started + grant.max_seconds, time.monotonic() + (plan.deadline - time.time())
+        )
+
+        def validate() -> None:
+            nonlocal execution
+            context, _ = _scope(project, plan.run.task)
+            permit = PilotReservation.acquire(_reservation_root(), owner=_owner(plan))
+            stack.callback(lambda: permit.release(release))
+            lease = Execution.open(context)
+            if lease is None:
+                raise ValueError("Native execution is busy")
+            execution = stack.enter_context(lease)
+            if _history(context, plan) is not None:
+                raise ValueError("Coordinator request already has native history")
+            admission(project, plan.run.task).validate(grant)
+            if time.monotonic() >= deadline:
+                raise ValueError("Coordinator deadline elapsed")
+
+        if not journal.authorize_dispatch(plan, validate):
+            return journal.receipt(grant.request)
+        assert execution is not None
+        release = "unknown"
+        try:
+            _run(journal, plan, execution, deadline)
+        except Exception:
+            # Even a failed response can follow a successful native commit.
+            pass
+    return journal.reconcile(grant.request)

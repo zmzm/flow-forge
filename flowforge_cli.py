@@ -152,11 +152,14 @@ def parser():
             cmd.add_argument("runner", choices=("opencode", "codex"))
         selection(cmd)
         output_option(cmd)
-    coordinator = sub.add_parser("coordinator", help="Preview task selection without dispatch")
+    from flowforge_dispatch_cli import add_commands
+
+    coordinator = sub.add_parser("coordinator", help="Preview or control explicitly approved runs")
     coordinator_actions = coordinator.add_subparsers(dest="action", required=True)
     coordinator_preview = coordinator_actions.add_parser("preview")
     coordinator_preview.add_argument("--project", action="append", required=True)
     output_option(coordinator_preview)
+    add_commands(coordinator_actions)
     pool = sub.add_parser("pool", help="Inspect or migrate the shared task pool")
     pools = pool.add_subparsers(dest="pool_action", required=True)
     pool_list = pools.add_parser("list", help="Read-only projection across registered projects")
@@ -350,6 +353,12 @@ def dispatch(args, allow_legacy=False):
         return _dispatch_pool(args)
 
     if args.command == "coordinator":
+        if args.action != "preview":
+            from flowforge_dispatch_cli import execute as execute_coordinator
+
+            data, code = execute_coordinator(args)
+            return data, code, None
+
         from flowforge_coordinator import recommend
         from flowforge_pool import filter_pool
 
