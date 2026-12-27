@@ -96,3 +96,21 @@ Trello list updates are read, applied and then read back. Trello permits manual
 changes between those calls. A change confirmed by the subsequent read requires
 operator intervention. Job scheduling can use the same commands once the write
 scope and schedule are approved. FP-06 runs these commands manually.
+
+
+### Inspect one local acceptance without contacting Trello
+
+`./flowforge trello evidence --project NAME --task-id ID --json` reads the
+current registered queue and the FP-08 sealed pilot review/decision. It does
+not need a board mapping, credentials, or network access. A positive
+`accepted_locally` identifies the exact run, result and decision; missing,
+ambiguous or stale evidence is not accepted. The receipt contains no local
+paths or review text. Inspecting it never changes the task or the board.
+
+This is **not** a production Done signal. The isolated fixture runner and
+local decision store do not provide verified shareable HTTPS review and
+acceptance links. Native push previews can report local pilot acceptance,
+but cannot publish the result or move the card to Done on that basis. A
+production evidence provider must first verify those links against the exact
+accepted result. Trello intake authorization and preview/apply reconciliation
+remain separate requirements.

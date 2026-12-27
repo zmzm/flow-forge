@@ -73,6 +73,8 @@ jobs:
           /usr/bin/bwrap --unshare-all --unshare-user --disable-userns \
             --ro-bind /usr /usr --ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 \
             -- /usr/bin/true
+      - name: Install pinned UI dependencies for isolated acceptance pilot
+        run: python -m pip install -r requirements-ui.txt
       - name: Require execution of isolation and review tests
         run: |
           python - <<'PY'
@@ -80,7 +82,7 @@ jobs:
           import unittest
 
           suite = unittest.defaultTestLoader.loadTestsFromNames(
-              ("tests.test_run_isolation", "tests.test_review", "tests.test_profile_execution")
+              ("tests.test_run_isolation", "tests.test_review", "tests.test_profile_execution", "tests.test_mvp_pilot")
           )
           result = unittest.TextTestRunner(verbosity=2).run(suite)
           if result.skipped:

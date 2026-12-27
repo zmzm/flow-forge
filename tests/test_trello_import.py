@@ -50,6 +50,20 @@ class FixtureClient:
         self.items[oid(1)] = replace(self.items[oid(1)], **fields)
 
 
+def fixture_mapping(context, board=20):
+    identity = read_valid_identity(context)
+    return dict(
+        schema_version=1,
+        binding_id=str(identity.queue_id),
+        project_id=str(identity.project_id),
+        workspace_id=oid(10),
+        board_id=oid(board),
+        ready_list_id=oid(30),
+        status_lists={"review": oid(31), "done": oid(32), "running": oid(33)},
+        publish_results=True,
+    )
+
+
 class TrelloCase(ProjectCase):
     def setUp(self):
         super().setUp()
@@ -61,16 +75,7 @@ class TrelloCase(ProjectCase):
         migration.apply_import(context, actor="fixture")
         identity = read_valid_identity(context)
         self.assertIsNotNone(identity)
-        value = dict(
-            schema_version=1,
-            binding_id=str(identity.queue_id),
-            project_id=str(identity.project_id),
-            workspace_id=oid(10),
-            board_id=oid(board),
-            ready_list_id=oid(30),
-            status_lists={"review": oid(31), "done": oid(32), "running": oid(33)},
-            publish_results=True,
-        )
+        value = fixture_mapping(context, board)
         self.write_mapping(value)
         return value
 

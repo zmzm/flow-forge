@@ -13,7 +13,9 @@ from tests import _bootstrap as _bootstrap
 # isort: split
 
 import flowforge_review as review
+from flowforge_acceptance import accepted_decision
 from flowforge_execution import Execution
+from flowforge_pool_models import RunRef
 from flowforge_profile_selection import set_project_profile
 from flowforge_run_workspace import IsolatedRunSpec
 from flowforge_storage import atomic_json
@@ -100,7 +102,13 @@ class Pilot(unittest.TestCase):
                 await pilot.press("escape", "escape", "escape")
                 self.assertIs(app.screen, app.projects_screen)
 
+        task = RunRef.from_json(result["run"]).task
+        self.assertIsNone(accepted_decision(project, task))
         asyncio.run(decide())
+        local = accepted_decision(project, task)
+        self.assertIsNotNone(local)
+        self.assertEqual(local.result_fingerprint, receipt["target"]["fingerprint"])
+        self.assertEqual(local.decision_id, receipt["decision_id"])
         self.assertEqual(review.review_status(project, spec.task_id)["state"], "done")
         self.assertEqual(project.tasks_file.read_bytes(), before)
         self.assertEqual(self.git(project.workspace, "rev-parse", "HEAD"), base)

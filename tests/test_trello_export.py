@@ -3,6 +3,7 @@ from unittest import mock
 from uuid import uuid4
 
 import flowforge_storage as storage
+from flowforge_acceptance import LocalDecision
 from flowforge_pool_models import RunRef
 from flowforge_trello_client import RemoteAction, RemoteError
 from flowforge_trello_export import (
@@ -84,6 +85,32 @@ class PushTests(TrelloCase):
         self.assertEqual(self.pull().outcomes[0].disposition, "unchanged")
         self.push()
         self.assertEqual(len(self.sends), 1)
+
+    def test_bound_card_with_local_only_receipt_cannot_publish(self):
+        self.set_status("done")
+        # Simulate the local decision authority's return value at this boundary;
+        # the isolated fixture runner is not authorized to execute imported cards.
+        decision = LocalDecision(str(uuid4()), 1, "a" * 64, str(uuid4()), str(uuid4()), "b" * 64)
+        with mock.patch(
+            "flowforge_trello_export.accepted_decision", return_value=decision
+        ) as reader:
+            plan = preview_push(self.context, self.client, self.evidence)
+            reader.assert_called_with(self.context, self.task_ref)
+            self.assertTrue(
+                any(
+                    o.disposition == "acceptance_unavailable"
+                    and o.detail == "local_pilot_acceptance_not_publishable"
+                    for o in plan.outcomes
+                )
+            )
+            self.assertEqual(
+                [(o.operation, o.desired) for o in plan.operations], [("move", oid(31))]
+            )
+            self.assertFalse(self.sends)
+            result = apply_push(self.context, self.client, self.evidence, plan.digest)
+            self.assertTrue(any(o.disposition == "acceptance_unavailable" for o in result.outcomes))
+        self.assertEqual(self.sends, [("move", oid(1), oid(31))])
+        self.assertEqual(self.client.card(oid(1)).list_id, oid(31))
 
     def test_exact_result_and_lost_responses_reconcile_without_replay(self):
         self.accept()

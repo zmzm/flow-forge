@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-import re
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from flowforge_acceptance import validate_attempt as _validate_attempt
+from flowforge_acceptance import validate_scoped_queue as _validate_scoped_queue
 from flowforge_archive import archived_log
-from flowforge_attempts import platform_run_ref, validated_runner_records
-from flowforge_config import RuntimeContext, config_home, state_home
+from flowforge_attempts import validated_runner_records
+from flowforge_config import RuntimeContext, config_home
 from flowforge_navigation import ProjectScope, project_scope
 from flowforge_pool_identity import IdentityConflict, RegistrationView, read_registration_views
 from flowforge_pool_models import IdentityBinding, TaskRef
@@ -24,7 +25,7 @@ from flowforge_review import (
     review_status,
 )
 from flowforge_run_evidence import digest_mapping, verified_manifest, verify_result
-from flowforge_storage import read_tasks_jsonl, validate_queue
+from flowforge_storage import read_tasks_jsonl
 from flowforge_trello_export import integration_status
 from flowforge_trello_state import State, SyncError
 
@@ -118,28 +119,6 @@ def _trello(context: RuntimeContext) -> tuple[str, str]:
     )
 
 
-def _validate_attempt(task_id: str, entry: Task, binding: IdentityBinding | None) -> None:
-    ref = entry["ref"]
-    attempt = ref["attempt_id"]
-    if entry.get("request_id") != ref["request_id"] or entry.get("attempt_id") != attempt:
-        raise ValueError("Request or attempt mismatch")
-    snapshot = entry.get("run_snapshot")
-    if snapshot is None and entry.get("platform_run_ref") is None:
-        return
-    if binding is None:
-        raise ValueError("Unbound run")
-    run = platform_run_ref(entry, binding.task_ref(task_id))
-    if not run or (snapshot is not None and snapshot["run"] != run.to_json()):
-        raise ValueError("Run mismatch")
-    if snapshot is not None:
-        # The isolated runtime uses a state-home pilot directory, not the native logs dir.
-        if not re.fullmatch(r"iso-[0-9a-f]{32}", attempt):
-            raise ValueError("Invalid pilot attempt")
-        root = state_home() / "isolated-pilot-v1" / "runs" / attempt
-        if snapshot["run_root"] != str(root) or root.resolve() != root:
-            raise ValueError("Pilot root outside this attempt")
-
-
 def _result_details(context: RuntimeContext, task_id: str, entry: Task) -> str:
     lines = ["", "", "RUN RESULT", f"Run ID: {_label(entry.get('platform_run_id'))}"]
     snapshot = entry.get("run_snapshot")
@@ -209,18 +188,6 @@ def _run_selection(task_id: str, entry: Task, binding: IdentityBinding | None) -
         entry.get("platform_run_id") or (entry.get("platform_run_ref") or {}).get("run_id"),
         binding.task_ref(task_id) if binding else None,
     )
-
-
-def _validate_scoped_queue(tasks: list[Task], binding: IdentityBinding | None) -> None:
-    validate_queue(tasks)
-    if any("platform_task_ref" in t or "platform_schema_version" in t for t in tasks):
-        if binding is None or any(
-            type(t.get("platform_schema_version")) is not int
-            or t["platform_schema_version"] != 1
-            or t.get("platform_task_ref") != binding.task_ref(t["id"]).to_json()
-            for t in tasks
-        ):
-            raise ValueError("Incomplete or mismatched task identity")
 
 
 def _project_items(

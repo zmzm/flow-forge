@@ -9,6 +9,7 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 import flowforge_storage as storage
+from flowforge_acceptance import LocalDecision, accepted_decision
 from flowforge_attempts import platform_run_ref
 from flowforge_config import RuntimeContext
 from flowforge_pool import (
@@ -97,6 +98,7 @@ def _safe_link(value: str) -> bool:
 class ExportEvidence:
     status: str
     result: VerifiedResult | None = None
+    local_decision: LocalDecision | None = None
 
 
 class ExportEvidenceSource(Protocol):
@@ -111,7 +113,8 @@ class NativeExportEvidence:
         )
         result = project_pool(PoolSnapshot((snapshot,)), ProductionAcceptanceSource())
         return ExportEvidence(
-            next((item.state for item in result.tasks if item.task == task), "pending")
+            next((item.state for item in result.tasks if item.task == task), "pending"),
+            local_decision=accepted_decision(context, task),
         )
 
 
@@ -153,7 +156,10 @@ class _Local:
     def fingerprint(self) -> str:
         result = self.evidence.result
         result_data = None if result is None else {**asdict(result), "run": result.run.to_json()}
-        return digest([self.row, self.evidence.status, result_data])
+        parts = [self.row, self.evidence.status, result_data]
+        if self.evidence.local_decision is not None:
+            parts.append(asdict(self.evidence.local_decision))
+        return digest(parts)
 
 
 def _local(
@@ -301,10 +307,11 @@ def _new_operations(
     finished = local.row.get("status") == "done"
     if local.approved is None and (
         status == "done"
-        or finished
+        or (finished or local.evidence.local_decision is not None)
         and (state.mapping.publish_results or "done" in state.mapping.status_lists)
     ):
-        outcomes.append(Outcome(card_id, "acceptance_unavailable", ref))
+        detail = "local_pilot_acceptance_not_publishable" if local.evidence.local_decision else ""
+        outcomes.append(Outcome(card_id, "acceptance_unavailable", ref, detail))
     if status == "done" and local.approved is None:
         status = "review"
     target = state.mapping.status_lists.get(status)

@@ -2,7 +2,9 @@
 
 import asyncio
 import hashlib
+import io
 import json
+from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -18,11 +20,14 @@ import flowforge_review as review
 import flowforge_sections as sections
 import flowforge_storage as storage
 import flowforge_sync as discovery
-from flowforge_pool_identity import read_valid_identity
+from flowforge_cli import main
+from flowforge_pool_identity import IdentityConflict, read_valid_identity
 from flowforge_pool_models import RunRef
 from flowforge_run_evidence import digest_mapping
+from flowforge_trello_export import NativeExportEvidence
 from tests.support.attempts import cancelled_attempt
 from tests.support.projects import ProjectCase
+from tests.test_trello_import import fixture_mapping
 
 
 class SectionTests(ProjectCase):
@@ -153,6 +158,82 @@ class SectionTests(ProjectCase):
         offer.submit()
         self.assertEqual(path.read_bytes(), after)
         self.assertEqual(self.context.tasks_file.read_bytes(), queue)
+
+    def test_native_evidence_is_exact_read_only_and_never_promotes_a_pilot(self):
+        offer, receipt = self.pending_acceptance()
+        args = [
+            "trello",
+            "evidence",
+            "--project",
+            self.context.project_id,
+            "--task-id",
+            self.task_id,
+            "--json",
+        ]
+
+        def evidence():
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(main(args), 0)
+            self.assertNotIn(str(self.context.workspace), out.getvalue())
+            return json.loads(out.getvalue())
+
+        self.assertFalse(evidence()["accepted_locally"])
+        offer.submit()
+        path, data = review._store(self.context, self.task_id)
+        before = (path.read_bytes(), self.context.tasks_file.read_bytes())
+        accepted = evidence()
+        self.assertTrue(accepted["accepted_locally"], accepted)
+        self.assertFalse(accepted["publishable"])
+        self.assertEqual(
+            accepted["decision"]["result_fingerprint"], receipt["target"]["fingerprint"]
+        )
+        self.assertEqual(accepted["decision"]["decision_id"], receipt["decision_id"])
+        self.assertEqual(accepted, evidence())
+        self.assertEqual(before, (path.read_bytes(), self.context.tasks_file.read_bytes()))
+        # Real native adapter, disposable local mapping and a fake read-only transport.
+        # The pilot has no card binding: no remote card can inherit its acceptance.
+        mapping = fixture_mapping(self.context)
+        storage.atomic_json(self.root / "trello" / (mapping["project_id"] + ".json"), mapping)
+        native = NativeExportEvidence()
+        read = native.read(self.context, self.binding.task_ref(self.task_id))
+        self.assertEqual(read.local_decision.decision_id, receipt["decision_id"])
+        self.assertIsNone(read.result)
+        data["reviews"].append(dict(data["reviews"][-1]))
+        storage.atomic_json(path, data)
+        self.assertIsNone(evidence()["decision"])
+        path.write_bytes(before[0])
+        entry = self.row["history"][-1]
+        artifact = Path(entry["result_evidence"]["manifest"]).parent / "result.patch"
+        artifact.write_bytes(b"changed")
+        self.assertIsNone(evidence()["decision"])
+
+    def test_evidence_errors_redact_private_context_and_exception(self):
+        args = [
+            "trello",
+            "evidence",
+            "--project",
+            self.context.project_id,
+            "--task-id",
+            self.task_id,
+            "--json",
+        ]
+        for error in (
+            IdentityConflict("invalid_identity", str(self.context.workspace)),
+            ValueError(str(self.context.workspace)),
+        ):
+            with mock.patch("flowforge_pool_identity.read_valid_identity", side_effect=error):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(main(args), 2)
+                self.assertNotIn(str(self.context.workspace), out.getvalue())
+                self.assertEqual(json.loads(out.getvalue())["error"], "Evidence unavailable")
+        args[3] = "unknown"
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(main(args), 2)
+        self.assertNotIn(str(self.context.config_dir), out.getvalue())
+        self.assertEqual(json.loads(out.getvalue())["error"], "Evidence unavailable")
 
     def test_expired_superseded_or_rebound_acceptance_cannot_write(self):
         offer, receipt = self.pending_acceptance()

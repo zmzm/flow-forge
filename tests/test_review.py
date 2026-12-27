@@ -10,8 +10,10 @@ from unittest import mock
 from uuid import uuid4
 
 import flowforge_review as review
+from flowforge_acceptance import accepted_decision
 from flowforge_cli import main
 from flowforge_execution import Execution
+from flowforge_pool_models import RunRef
 from flowforge_run_workspace import IsolatedRunSpec
 from flowforge_sections import load_section
 from flowforge_storage import atomic_json
@@ -69,9 +71,12 @@ class ReviewTests(unittest.TestCase):
             review.decide(*self.args, result["decision_id"], "reject")
         review.decide(*self.args, result["decision_id"], "accept")
         self.assertEqual(self.status()["state"], "done")
+        task = RunRef.from_json(result["target"]["run"]).task
+        self.assertEqual(accepted_decision(self.context, task).decision_id, result["decision_id"])
         self.assertFalse(load_section("Approvals").items)
         self.assertEqual(original, self.context.tasks_file.read_bytes())
         self.rules(True)
+        self.assertIsNone(accepted_decision(self.context, task))
         self.assertNotEqual(self.status()["state"], "done")
 
     def test_return_and_repair(self):

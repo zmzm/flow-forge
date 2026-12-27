@@ -206,11 +206,13 @@ def parser():
         "trello", help="Inspect or manually synchronize a project's Trello board"
     )
     trello_actions = trello.add_subparsers(dest="action", required=True)
-    for action in ("status", "pull", "push"):
+    for action in ("status", "evidence", "pull", "push"):
         cmd = trello_actions.add_parser(action)
         cmd.add_argument("--project")
         output_option(cmd)
-        if action != "status":
+        if action == "evidence":
+            cmd.add_argument("--task-id", required=True)
+        if action in {"pull", "push"}:
             cmd.add_argument("--apply", action="store_true", help="Default is a read-only preview")
             cmd.add_argument("--expected-plan", metavar="DIGEST")
     return root
@@ -577,6 +579,31 @@ def _dispatch_trello(args: argparse.Namespace) -> tuple[dict, int, RuntimeContex
         if not args.project:
             raise SyncError("project_required", "Trello requires an explicit --project")
         context = resolve_context(args.project)
+        if args.action == "evidence":
+            from flowforge_acceptance import accepted_decision
+            from flowforge_pool_identity import read_valid_identity
+
+            binding = read_valid_identity(context)
+            if binding is None:
+                raise SyncError(
+                    "identity_required", "Evidence requires a registered project identity"
+                )
+            decision = accepted_decision(context, binding.task_ref(args.task_id))
+            return (
+                {
+                    **envelope,
+                    "project": context.project_id,
+                    "task_id": args.task_id,
+                    "accepted_locally": decision is not None,
+                    "publishable": False,
+                    "reason": "local_pilot_acceptance_not_publishable"
+                    if decision
+                    else "no_current_acceptance",
+                    "decision": asdict(decision) if decision else None,
+                },
+                0,
+                None,  # This operator report must not include the local workspace path.
+            )
         if args.action == "status":
             from flowforge_trello_export import integration_status
 
@@ -612,9 +639,21 @@ def _dispatch_trello(args: argparse.Namespace) -> tuple[dict, int, RuntimeContex
             context,
         )
     except (SyncError, RemoteError) as error:
+        if args.action == "evidence":
+            return {**envelope, "reason": error.code, "error": "Evidence unavailable"}, 2, None
         return {**envelope, "reason": error.code, "error": str(error)}, 2, context
     except IdentityConflict as error:
+        if args.action == "evidence":
+            return {**envelope, "reason": error.reason, "error": "Evidence unavailable"}, 2, None
         return {**envelope, "reason": error.reason, "error": str(error)}, 2, context
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError) as error:
+        if args.action == "evidence":
+            return (
+                {**envelope, "reason": "configuration_error", "error": "Evidence unavailable"},
+                2,
+                None,
+            )
+        raise error
 
 
 def _dispatch_pool(args: argparse.Namespace) -> tuple[dict, int, object]:
