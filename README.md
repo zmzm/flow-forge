@@ -32,6 +32,23 @@ Update the pipx install with `pipx upgrade flowforge-cli`. From a local checkout
 you can instead use `pipx install .`. The source launcher `./flowforge`, explicit
 `flowforge ui`, and the advanced `flowforge project add` syntax remain available.
 
+### Import from Trello
+
+In a registered workspace, connect a board by URL. Choose the intake list when
+prompted, or pass its exact name or ID with `--list`. Add another board with a
+different local name to keep both sources in the same project.
+
+```sh
+flowforge trello add https://trello.com/b/AbCd1234 --source alerts
+flowforge trello sources
+flowforge trello pull --source alerts --json                 # preview
+flowforge trello pull --source alerts --apply --expected-plan DIGEST
+```
+
+Set `FLOWFORGE_TRELLO_API_KEY` and `FLOWFORGE_TRELLO_API_TOKEN` in your operator
+environment. Adding a source never changes Trello or starts a task; applying a
+pull only imports into the local project. [Trello setup and limitations](docs/trello.md).
+
 ## Try the terminal UI from a checkout
 
 You need Python 3.10+ on a Unix-like system. Install the optional UI dependencies

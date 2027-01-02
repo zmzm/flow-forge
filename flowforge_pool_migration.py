@@ -1016,7 +1016,9 @@ def inspect_import(context: config.RuntimeContext) -> ImportReport:
     return ImportReport(context.project_id, "pending", row_count, attempt_count, "not_imported")
 
 
-def apply_import(context: config.RuntimeContext, *, actor: str) -> ImportReport:
+def apply_import(
+    context: config.RuntimeContext, *, actor: str, empty_only: bool = False
+) -> ImportReport:
     lease = storage.acquire_execution(context)
     if lease is None:
         try:
@@ -1028,6 +1030,17 @@ def apply_import(context: config.RuntimeContext, *, actor: str) -> ImportReport:
     try:
         with storage.file_transaction(_registry_lock_path(context)):
             with storage.file_transaction(context.tasks_file):
+                if empty_only and (
+                    context.tasks_file.is_symlink()
+                    or not context.tasks_file.is_file()
+                    or storage.queue_fence_path(context.tasks_file).exists()
+                    or _incomplete_manifests(context)
+                    or storage.read_tasks_jsonl(context.tasks_file)
+                ):
+                    raise MigrationError(
+                        "explicit_import_required",
+                        "Inspect and enroll this queue with flowforge pool import first",
+                    )
                 return _apply_locked(context, actor=actor)
     finally:
         lease.close()

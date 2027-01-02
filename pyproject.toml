@@ -59,6 +59,7 @@ py-modules = [
     "flowforge_trello_client",
     "flowforge_trello_export",
     "flowforge_trello_state",
+    "flowforge_trello_setup",
     "flowforge_ui",
     "flowforge_watch",
     "flowforge_workflows",

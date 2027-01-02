@@ -98,6 +98,11 @@ def _trello(context: RuntimeContext) -> tuple[str, str]:
     try:
         status = integration_status(State.open(context))
     except SyncError as error:
+        if error.code == "source_required":
+            return (
+                "Multiple sources",
+                f"{error}. Inspect each with flowforge trello status --source NAME. Remote status unknown.",
+            )
         if error.code == "mapping_missing":
             return "Not configured", "No local Trello mapping. Remote status unknown."
         raise

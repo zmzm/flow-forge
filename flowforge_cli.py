@@ -212,11 +212,16 @@ def parser():
         "trello", help="Inspect or manually synchronize a project's Trello board"
     )
     trello_actions = trello.add_subparsers(dest="action", required=True)
-    for action in ("status", "pull", "push"):
+    for action in ("add", "sources", "status", "pull", "push"):
         cmd = trello_actions.add_parser(action)
         cmd.add_argument("--project")
         output_option(cmd)
-        if action != "status":
+        if action != "sources":
+            cmd.add_argument("--source", help="Local board alias")
+        if action == "add":
+            cmd.add_argument("board", help="Trello board URL, short link, or ID")
+            cmd.add_argument("--list", dest="ready_list", help="Open intake list name or ID")
+        if action in ("pull", "push"):
             cmd.add_argument("--apply", action="store_true", help="Default is a read-only preview")
             cmd.add_argument("--expected-plan", metavar="DIGEST")
     return root
@@ -582,32 +587,72 @@ def _dispatch_trello(args: argparse.Namespace) -> tuple[dict, int, RuntimeContex
     from flowforge_trello import apply_pull, preview_pull
     from flowforge_trello_client import RemoteError, TrelloClient
     from flowforge_trello_export import NativeExportEvidence, apply_push, preview_push
-    from flowforge_trello_state import State, SyncError
+    from flowforge_trello_setup import add_source, project_context
+    from flowforge_trello_state import State, SyncError, sources
 
     context = None
     envelope = {"trello_schema_version": 1, "action": args.action}
     try:
-        if not args.project:
-            raise SyncError("project_required", "Trello requires an explicit --project")
-        context = resolve_context(args.project)
+        context = project_context(args.project)
+        if args.action == "add":
+            data = add_source(
+                context,
+                TrelloClient.from_env(),
+                args.board,
+                args.source,
+                args.ready_list,
+                interactive=not args.json and sys.stdin.isatty() and sys.stderr.isatty(),
+                project=args.project,
+            )
+            return {**envelope, **data}, 0, context
+        if args.action == "sources":
+            try:
+                local = sources(context)
+            except SyncError as error:
+                if error.code != "identity_missing":
+                    raise
+                local = {}
+            return (
+                {
+                    **envelope,
+                    "sources": [
+                        {
+                            "source": alias,
+                            "board_id": mapping.board_id,
+                            "ready_list_id": mapping.ready_list_id,
+                        }
+                        for alias, mapping in sorted(local.items())
+                    ],
+                },
+                0,
+                context,
+            )
         if args.action == "status":
             from flowforge_trello_export import integration_status
 
-            return {**envelope, **integration_status(State.open(context))}, 0, context
+            return {**envelope, **integration_status(State.open(context, args.source))}, 0, context
         if bool(args.apply) != bool(args.expected_plan):
             raise SyncError("plan_required", "Use --apply and --expected-plan together")
-        State.open(context)
+        State.open(context, args.source)
         client = TrelloClient.from_env()
         if args.action == "pull":
             report = (
-                apply_pull(context, client, args.expected_plan)
+                apply_pull(context, client, args.expected_plan, source=args.source)
                 if args.apply
-                else preview_pull(context, client)
+                else preview_pull(context, client, source=args.source)
             )
         elif args.apply:
-            report = apply_push(context, client, NativeExportEvidence(), args.expected_plan)
+            report = apply_push(
+                context,
+                client,
+                NativeExportEvidence(args.source),
+                args.expected_plan,
+                source=args.source,
+            )
         else:
-            report = preview_push(context, client, NativeExportEvidence())
+            report = preview_push(
+                context, client, NativeExportEvidence(args.source), source=args.source
+            )
         issues = {
             "acceptance_unavailable",
             "auth_required",
@@ -833,6 +878,14 @@ def main(argv=None, allow_legacy=False):
         code = 2
         if not args.json:
             print(f"Configuration error: {exc}", file=sys.stderr)
+    if (
+        args.command == "trello"
+        and not args.json
+        and code == 2
+        and "error" in envelope
+        and envelope.get("reason") != "configuration_error"
+    ):
+        print(f"Trello: {envelope['error']}", file=sys.stderr)
     if args.json:
         print(json.dumps(envelope, ensure_ascii=False, indent=2))
     elif code != 2 or "error" not in envelope:

@@ -7,12 +7,56 @@ explicit execution share that restriction.
 
 ## Configure a project
 
-Initialize the project's queue and scoped identity with the existing project and
-`flowforge pool import` commands. For a directory-source project, run
-`flowforge sync --project PROJECT` to initialize the native queue first.
+Register the workspace with `flowforge add` if you have not already done so.
+Provision dedicated Trello credentials (see below). From that workspace or a
+subdirectory:
 
-Save one mapping at `$FLOWFORGE_CONFIG_DIR/trello/<project-uuid>.json` using the UUID
-from the pool identity. The default configuration root is `~/.config/flowforge`.
+```sh
+# Example URL: replace with the board you actually want to connect.
+flowforge trello add https://trello.com/b/AbCd1234 --source gateway
+# For scripts, name the intake list explicitly:
+flowforge trello add https://trello.com/b/WxYz5678 --source family --list "Ready"
+flowforge trello sources
+flowforge trello status --source gateway
+flowforge trello pull --source gateway --json
+flowforge trello pull --source gateway --apply --expected-plan DIGEST
+```
+
+Any open list can serve as the source's Ready list. Interactive terminals offer
+a numbered list; JSON and non-interactive calls require the exact list name or
+full ID. A duplicate list name needs the ID. The command accepts a regular
+Trello board URL, its short link, or its full ID, and verifies board and list
+ownership via read-only requests to the Trello API. No tokens go into the
+mapping. `--source` is optional at setup: by default the alias is derived from
+the board name. A duplicate alias requires a new name. Repeating the same setup
+does not overwrite or reset existing state.
+
+A newly registered empty queue is enrolled automatically. Nonempty unenrolled
+queues need an explicit `flowforge pool import` decision first (inspect before
+using `--apply --actor NAME`). A directory source whose queue does not yet exist
+needs `flowforge sync --project PROJECT` first. All writes by `trello add` are
+local. It does not import, publish, execute tasks, or grant Trello write scope.
+
+Use `--project PROJECT` when outside a registered workspace or when multiple
+registrations match the current directory. Selecting a project does not select
+a board. When more than one board is connected, both previews and applies
+require a source alias; there is no implicit default or broadcast operation.
+Local status and `trello sources` do not require a network connection.
+Preview digests, stored receipts and outgoing operations belong only to the
+selected binding. Two boards may feed one queue, but a transferred card is not
+silently adopted by another binding. A pull captures title, description, URL,
+labels and due date, not native Trello checklists. Imported cards do not run
+automatically.
+
+## Advanced configuration and existing installations
+
+Auto-created named mappings live under
+`$FLOWFORGE_CONFIG_DIR/trello/<project-uuid>.<source>.json`. Their outbound
+status map is empty and result publication is disabled by default.
+Existing `<project-uuid>.json` mappings are unchanged and listed as `default`;
+a project with just one source still works without `--source`. Preserve the
+binding UUID and existing files/receipts when adding another board. Inside a
+trusted mapping the schema remains:
 
 ```json
 {
@@ -34,8 +78,7 @@ from the pool identity. The default configuration root is `~/.config/flowforge`.
 
 Generate a fresh UUID for `binding_id`. Use the full 24-character IDs for the Trello
 workspace, board and lists. List IDs must be distinct and belong to the mapped
-board. Omit outbound states that FlowForge should leave alone. Use a board dedicated
-to the project. Each active board and each imported card belongs to a single
+board. Omit outbound states that FlowForge should leave alone. A board cannot be attached to a second project or source. Each active board and each imported card belongs to a single
 binding. A moved card retains its original ownership until an operator resolves
 the transfer.
 
