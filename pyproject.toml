@@ -1,3 +1,77 @@
+[build-system]
+requires = ["setuptools>=65"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flowforge-cli"
+version = "0.1.0"
+description = "Local terminal workspace for FlowForge projects and agent workflows"
+requires-python = ">=3.10"
+dynamic = ["dependencies"]
+
+[project.scripts]
+flowforge = "flowforge_cli:main"
+
+[tool.setuptools]
+packages = ["notifications", "flowforge_resources"]
+py-modules = [
+    "flowforge_admission",
+    "flowforge_agents",
+    "flowforge_archive",
+    "flowforge_attempts",
+    "flowforge_cli",
+    "flowforge_codex",
+    "flowforge_config",
+    "flowforge_coordinator",
+    "flowforge_coordinator_offline",
+    "flowforge_delegation",
+    "flowforge_delegation_evidence",
+    "flowforge_dispatch",
+    "flowforge_dispatch_cli",
+    "flowforge_execution",
+    "flowforge_fixture",
+    "flowforge_inspection",
+    "flowforge_isolated",
+    "flowforge_models",
+    "flowforge_navigation",
+    "flowforge_navigation_ui",
+    "flowforge_opencode",
+    "flowforge_pool",
+    "flowforge_pool_identity",
+    "flowforge_pool_migration",
+    "flowforge_pool_models",
+    "flowforge_profile_selection",
+    "flowforge_profiles",
+    "flowforge_requests",
+    "flowforge_review",
+    "flowforge_run_evidence",
+    "flowforge_run_sandbox",
+    "flowforge_run_workspace",
+    "flowforge_runner_config",
+    "flowforge_runners",
+    "flowforge_sections",
+    "flowforge_service",
+    "flowforge_status",
+    "flowforge_storage",
+    "flowforge_sync",
+    "flowforge_theme",
+    "flowforge_trello",
+    "flowforge_trello_client",
+    "flowforge_trello_export",
+    "flowforge_trello_state",
+    "flowforge_ui",
+    "flowforge_watch",
+    "flowforge_workflows",
+    "headless_runner",
+    "pipeline_runner",
+]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements-ui.txt"]}
+
+[tool.setuptools.package-data]
+flowforge_resources = ["steps.json"]
+
 [tool.ruff]
 target-version = "py310"
 line-length = 100

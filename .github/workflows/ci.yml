@@ -43,6 +43,12 @@ jobs:
         run: python -m pip install -r requirements-dev.txt
       - name: Lint, format, type-check, compile and test including the UI
         run: python scripts/check.py
+      - name: Smoke-test an installed wheel outside the checkout
+        run: |
+          python -m pip wheel --no-deps . -w "$RUNNER_TEMP/ff-wheel"
+          python -m venv "$RUNNER_TEMP/ff-installed"
+          "$RUNNER_TEMP/ff-installed/bin/pip" install "$RUNNER_TEMP"/ff-wheel/*.whl
+          python scripts/smoke_installed_cli.py "$RUNNER_TEMP/ff-installed/bin/flowforge"
 
   isolation:
     name: Isolation and acceptance (Bubblewrap)

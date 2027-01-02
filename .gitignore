@@ -8,3 +8,7 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 *.mutation.lock
+
+/build/
+/dist/
+/*.egg-info/
