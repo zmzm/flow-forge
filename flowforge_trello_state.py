@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import stat
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -127,27 +130,89 @@ class TrelloMapping:
         }
 
 
-def read_mapping(context: RuntimeContext) -> TrelloMapping:
-    identity = scoped_identity(context)
+def source_alias(value: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", value):
+        raise SyncError(
+            "invalid_source", "Use a source name of up to 63 lowercase letters, digits, _ or -"
+        )
+    return value
+
+
+def mapping_directory() -> Path:
     directory = config_home() / "trello"
-    path = directory / f"{identity.project_id}.json"
+    if directory.is_symlink():
+        raise SyncError("invalid_mapping", "Trello configuration directory must not be a symlink")
+    return directory
+
+
+def _mapping_file(path: Path) -> TrelloMapping:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
-        current = TrelloMapping.parse(json.loads(path.read_text(encoding="utf-8")))
-        if current.project_id != str(identity.project_id):
-            raise ValueError("Trello mapping project ID does not match the project identity")
-        for other_path in directory.glob("*.json"):
-            if other_path == path:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Invalid mapping file")
+        with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as handle:
+            content = handle.read(64 * 1024 + 1)
+        if len(content) > 64 * 1024:
+            raise ValueError("Oversized mapping file")
+        return TrelloMapping.parse(json.loads(content))
+    finally:
+        os.close(fd)
+
+
+def all_sources() -> dict[tuple[str, str], TrelloMapping]:
+    directory = mapping_directory()
+    result: dict[tuple[str, str], TrelloMapping] = {}
+    boards: set[str] = set()
+    bindings: set[str] = set()
+    try:
+        try:
+            files = sorted(directory.iterdir())
+        except FileNotFoundError:
+            return {}
+        for path in files:
+            if path.suffix != ".json":
                 continue
-            other = TrelloMapping.parse(json.loads(other_path.read_text(encoding="utf-8")))
-            if other_path.stem != other.project_id:
-                raise ValueError("Trello mapping filename does not match its project ID")
-            if other.board_id == current.board_id or other.binding_id == current.binding_id:
-                raise ValueError("Trello board or binding is already mapped to another project")
-    except FileNotFoundError:
-        raise SyncError("mapping_missing", f"Missing Trello mapping in {directory}") from None
-    except (OSError, ValueError, TypeError, AttributeError) as exc:
+            mapping = _mapping_file(path)
+            project, sep, suffix = path.stem.partition(".")
+            alias = source_alias(suffix) if sep else "default"
+            key = (mapping.project_id, alias)
+            if (
+                project != mapping.project_id
+                or key in result
+                or (sep and alias == "default")
+                or mapping.board_id in boards
+                or mapping.binding_id in bindings
+            ):
+                raise ValueError("Conflicting source registration")
+            result[key] = mapping
+            boards.add(mapping.board_id)
+            bindings.add(mapping.binding_id)
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError) as exc:
         raise SyncError("invalid_mapping", "Invalid or conflicting Trello mapping") from exc
-    return current
+    return result
+
+
+def sources(context: RuntimeContext) -> dict[str, TrelloMapping]:
+    identity = scoped_identity(context)
+    return {
+        name: mapping
+        for (project, name), mapping in all_sources().items()
+        if project == str(identity.project_id)
+    }
+
+
+def read_mapping(context: RuntimeContext, source: str | None = None) -> TrelloMapping:
+    available = sources(context)
+    if not available:
+        raise SyncError("mapping_missing", "No Trello source. Run flowforge trello add BOARD")
+    if source is not None and source in available:
+        return available[source]
+    if source is None and len(available) == 1:
+        return next(iter(available.values()))
+    names = ", ".join(sorted(available))
+    if source is not None:
+        raise SyncError("unknown_source", f"Unknown Trello source; available: {names}")
+    raise SyncError("source_required", f"Choose --source from: {names}")
 
 
 def registry_path() -> Path:
@@ -275,8 +340,8 @@ class State:
     identity: IdentityBinding
 
     @classmethod
-    def open(cls, context: RuntimeContext) -> State:
-        mapping = read_mapping(context)
+    def open(cls, context: RuntimeContext, source: str | None = None) -> State:
+        mapping = read_mapping(context, source)
         identity = scoped_identity(context)
         if str(identity.project_id) != mapping.project_id:
             raise SyncError("conflict", "Project identity changed while loading the mapping")

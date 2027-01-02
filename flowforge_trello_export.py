@@ -104,8 +104,11 @@ class ExportEvidenceSource(Protocol):
 
 
 class NativeExportEvidence:
+    def __init__(self, source: str | None = None) -> None:
+        self.source = source
+
     def read(self, context: RuntimeContext, task: TaskRef) -> ExportEvidence:
-        state = State.open(context)
+        state = State.open(context, self.source)
         snapshot = PoolProjectSnapshot(
             context.project_id, state.identity, tuple(read_rows(context))
         )
@@ -329,8 +332,10 @@ def preview_push(
     context: RuntimeContext,
     client: TrelloClient,
     evidence: ExportEvidenceSource,
+    *,
+    source: str | None = None,
 ) -> PushPlan:
-    state = State.open(context)
+    state = State.open(context, source)
     validate_board(state, client)
     outcomes = []
     operations = []
@@ -557,6 +562,7 @@ def _deliver(
     operation: ExportIntent,
     *,
     own_move: bool,
+    source: str | None = None,
 ) -> str:
     card_id = operation.card_id
     with storage.file_transaction(registry_path()):
@@ -569,7 +575,7 @@ def _deliver(
     fresh_observation = _remote(state, client, card_id)
     writer = client.writer()
     with storage.file_transaction(registry_path()):
-        if State.open(context) != state:
+        if State.open(context, source) != state:
             return "conflict"
         record = _read_intent(state, operation)
         if record and record["delivery_state"] in {"in_flight", "acknowledged", "conflict"}:
@@ -613,7 +619,7 @@ def _deliver(
         current = _remote(state, client, card_id)
         if (
             target_mismatch
-            or State.open(context) != state
+            or State.open(context, source) != state
             or current.token != fresh_observation.token
             or not _fresh(
                 _local(context, state, card_id, evidence), operation, current, own_move=own_move
@@ -652,10 +658,12 @@ def apply_push(
     client: TrelloClient,
     evidence: ExportEvidenceSource,
     expected_plan: str,
+    *,
+    source: str | None = None,
 ) -> SyncReport:
-    state = State.open(context)
-    plan = preview_push(context, client, evidence)
-    if plan.digest != expected_plan or State.open(context) != state:
+    state = State.open(context, source)
+    plan = preview_push(context, client, evidence, source=source)
+    if plan.digest != expected_plan or State.open(context, source) != state:
         raise SyncError("conflict", "Push preview is stale")
     outcomes = [
         item
@@ -666,7 +674,13 @@ def apply_push(
     for operation in plan.operations:
         try:
             status = _deliver(
-                context, state, client, evidence, operation, own_move=operation.card_id in moved
+                context,
+                state,
+                client,
+                evidence,
+                operation,
+                own_move=operation.card_id in moved,
+                source=source,
             )
         except (RemoteError, SyncError) as error:
             if error.code == "invalid_state":

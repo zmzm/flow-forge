@@ -34,6 +34,37 @@ def trello_id(value: object) -> str:
     return value
 
 
+def board_locator(value: str) -> str:
+    """Extract a board reference, never an address to send credentials to."""
+    if len(value) > 1024:
+        raise RemoteError(
+            "invalid_board",
+            "Expected a Trello board ID, short link or https://trello.com/b/... URL",
+        )
+    ref = r"(?:[a-f0-9]{24}|[A-Za-z0-9]{8})"
+    match = re.fullmatch(rf"(?:https://trello[.]com/b/({ref})(?:/[\w%~-]+)?/?|({ref}))", value)
+    if not match:
+        raise RemoteError(
+            "invalid_board",
+            "Expected a Trello board ID, short link or https://trello.com/b/... URL",
+        )
+    return match.group(1) or match.group(2)
+
+
+@dataclass(frozen=True)
+class BoardInfo:
+    board_id: str
+    workspace_id: str
+    name: str
+    lists: tuple[tuple[str, str], ...]
+
+
+def _remote_name(value: object) -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= 512 or not value.isprintable():
+        raise ValueError("Invalid resource name")
+    return value
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args: Any, **kwargs: Any) -> None:
         return None
@@ -211,6 +242,41 @@ class TrelloClient:
                 break
             query["before"] = remote_id
         raise RemoteError("remote_error", "Trello pagination made insufficient progress")
+
+    def discover_board(self, locator: str) -> BoardInfo:
+        ref = board_locator(locator)
+        raw = self._request(
+            "GET", f"boards/{ref}", query={"fields": "id,idOrganization,shortLink,name,closed"}
+        )
+
+        def parse_board(data: dict[str, Any]) -> tuple[str, str, str]:
+            board = trello_id(data["id"])
+            expected = board if len(ref) == 24 else data["shortLink"]
+            if ref != expected or data["closed"] is not False:
+                raise ValueError("Closed or mismatched board")
+            return board, trello_id(data["idOrganization"]), _remote_name(data["name"])
+
+        board, workspace, name = _decode(parse_board, raw)
+        raw = self._request(
+            "GET",
+            f"boards/{board}/lists",
+            query={"filter": "open", "fields": "id,idBoard,name,closed"},
+        )
+
+        def parse_lists(data: Any) -> tuple[tuple[str, str], ...]:
+            if not isinstance(data, list):
+                raise ValueError("Invalid list collection")
+            result = []
+            seen = set()
+            for item in data:
+                key = trello_id(item["id"])
+                if key in seen or item["idBoard"] != board or item["closed"] is not False:
+                    raise ValueError("Invalid Ready list")
+                seen.add(key)
+                result.append((key, _remote_name(item["name"])))
+            return tuple(result)
+
+        return BoardInfo(board, workspace, name, _decode(parse_lists, raw))
 
     def cards(self, board_id: str) -> Iterator[RemoteCard]:
         for raw in self._pages(

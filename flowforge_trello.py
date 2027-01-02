@@ -273,8 +273,10 @@ def _plan(
     return PullPlan(fingerprint, tuple(entry.outcome for entry in candidates)), candidates
 
 
-def preview_pull(context: RuntimeContext, client: TrelloClient) -> PullPlan:
-    state = State.open(context)
+def preview_pull(
+    context: RuntimeContext, client: TrelloClient, *, source: str | None = None
+) -> PullPlan:
+    state = State.open(context, source)
     remote = _remote_cards(state, client)
     return _plan(context, state, remote, read_rows(context))[0]
 
@@ -404,11 +406,13 @@ def _local_transaction(context: RuntimeContext) -> Iterator[bool]:
             locks.close()
 
 
-def apply_pull(context: RuntimeContext, client: TrelloClient, expected_plan: str) -> SyncReport:
-    state = State.open(context)
+def apply_pull(
+    context: RuntimeContext, client: TrelloClient, expected_plan: str, *, source: str | None = None
+) -> SyncReport:
+    state = State.open(context, source)
     remote = _remote_cards(state, client)
     with _local_transaction(context) as busy:
-        if state != State.open(context):
+        if state != State.open(context, source):
             raise SyncError("conflict", "Trello mapping changed since preview")
         storage.require_queue_writable(context.tasks_file)
         rows = read_rows(context)
