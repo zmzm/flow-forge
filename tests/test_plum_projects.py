@@ -211,7 +211,7 @@ class PlumProjectsTests(ProjectCase, unittest.IsolatedAsyncioTestCase):
                 await pilot.press("enter")
                 self.assertIsInstance(app.screen, navigation.FirstProjectSetup)
                 text = " ".join(str(widget.render()) for widget in app.screen.query(Static))
-                self.assertIn("flowforge project add", text)
+                self.assertIn("flowforge add", text)
                 await pilot.press("escape")
                 self.assertIs(app.screen, screen)
                 self.assertIs(app.focused, setup)

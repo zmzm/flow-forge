@@ -13,6 +13,7 @@ from pathlib import Path
 import pipeline_runner as pr
 from flowforge_config import (
     RuntimeContext,
+    add_current_project,
     add_project,
     config_home,
     identifier,
@@ -20,6 +21,7 @@ from flowforge_config import (
     resolve_context,
 )
 from flowforge_execution import Execution, preflight
+from flowforge_resources import DEFAULT_WORKFLOW
 from flowforge_storage import acquire_execution
 
 SCHEMA_VERSION = 1
@@ -50,6 +52,10 @@ def parser():
     sub = root.add_subparsers(dest="command", required=True)
     ui = sub.add_parser("ui", help="Open the project menu or a selected project's tasks")
     selection(ui)
+    quick_add = sub.add_parser("add", help="Register the current directory without running it")
+    quick_add.add_argument("--name", help="Project identifier (default: directory name)")
+    quick_add.add_argument("--tasks-dir", type=Path, help="Existing directory of task definitions")
+    output_option(quick_add)
     projects = sub.add_parser("project")
     project_sub = projects.add_subparsers(dest="action", required=True)
     listing = project_sub.add_parser("list")
@@ -411,6 +417,13 @@ def dispatch(args, allow_legacy=False):
         )
 
     context = None
+    if args.command == "add":
+        path = add_current_project(args.name, args.tasks_dir)
+        return (
+            {"config_file": str(path), "project": path.stem, "workspace": str(Path.cwd())},
+            0,
+            None,
+        )
     if args.command == "project":
         if args.action == "list":
             return {"projects": list_projects()}, 0, context
@@ -459,7 +472,7 @@ def dispatch(args, allow_legacy=False):
                 atomic_json(target, {"steps": steps})
         else:
             if not target.exists() and name == "default":
-                target = Path(__file__).with_name("steps.json")
+                target = DEFAULT_WORKFLOW
             if not target.exists():
                 raise ValueError(f"Unknown workflow: {name}")
         return (
@@ -794,7 +807,8 @@ def _pool_migration_json(report) -> dict:
 
 
 def main(argv=None, allow_legacy=False):
-    args = parser().parse_args(argv)
+    arguments = sys.argv[1:] if argv is None else argv
+    args = parser().parse_args(arguments or ["ui"])
     if args.command == "ui":
         return _launch_ui(args, menu=not (args.project or args.project_config))
     logging.basicConfig(

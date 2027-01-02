@@ -55,7 +55,7 @@ Note: in legacy mode `STEPS_FILE` is derived as `steps.json` next to `TASKS_FILE
 
 ## Architecture
 
-Flat modules, no packaging:
+Flat modules, packaged with setuptools via pyproject.toml; the installed flowforge command shares the source launcher entry point:
 
 - `tasks-ui.py` — compatibility launcher; `flowforge_ui.py` contains the importable Textual app. Tasks table + details panel + live events feed. Modal screens: `EditTaskScreen` (workflow, catalog agents + run steps), `EditStepsConfigScreen`. Runner executes in a daemon thread; events are marshaled to the UI via `call_from_thread`. CLI argument parsing and lazy UI import live in `flowforge_cli.ui_main`.
 - `pipeline_runner.py` — task/step planning, checkpoint validation, lifecycle and runner events. Retains legacy imports/wrappers for storage, workflow and OpenCode helpers.

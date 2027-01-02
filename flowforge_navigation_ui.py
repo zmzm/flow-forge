@@ -463,18 +463,12 @@ class FirstProjectSetup(ModalScreen[None]):
         with VerticalScroll():
             yield Static(
                 Text("Add your first project", style="bold")
+                .append("\n\nIn a terminal, open the folder you want to register.\n")
+                .append("\ncd /path/to/project\nflowforge add\n", style="bold")
                 .append(
-                    "\n\nFrom the FlowForge checkout, replace the example name and paths with yours.\n"
-                )
-                .append(
-                    "\n./flowforge project add my-project \\\n"
-                    "  --workspace /path/to/repo \\\n"
-                    "  --tasks-dir /path/to/inbox\n"
-                    "./flowforge sync --project my-project\n",
-                    style="bold",
-                )
-                .append(
-                    "\nFor an existing JSONL queue, use --tasks-file instead and skip sync."
+                    "\nAlready have a task inbox? Use flowforge add --tasks-dir ./tasks, "
+                    "then flowforge sync --project NAME. From a source checkout, "
+                    "use the full path to its flowforge launcher."
                     "\nReturn here with Esc, then press u to refresh. Nothing has been created."
                 )
             )

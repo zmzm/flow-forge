@@ -7,7 +7,32 @@ own queue and history. Navigation never starts an agent.
 
 ![FlowForge task workspace with a sample project's queue and task details](assets/ui/project-workspace.png)
 
-## Try the terminal UI
+## Install once, use from any directory
+
+On Linux or macOS with Python 3.10+ and pipx installed:
+
+```sh
+pipx install git+https://github.com/zmzm/flow-forge.git
+pipx ensurepath  # reopen the terminal if pipx updates your PATH
+cd /path/to/your/project
+flowforge add
+flowforge         # opens Projects; it never starts a run by itself
+```
+
+`flowforge add` registers exactly the current folder (not its enclosing Git root).
+Its name defaults to the folder name with unsupported characters replaced by a dash;
+use `--name NAME` to choose another ID. Registration leaves your checkout untouched.
+The default task inbox is `~/.local/state/flowforge/NAME/tasks/`; create a folder
+with a `task.md` there and run `flowforge sync --project NAME` to discover it.
+Or register an **existing** task directory with `flowforge add --tasks-dir ./tasks`
+and then sync. Use `flowforge project show NAME` to see the actual paths.
+`FLOWFORGE_CONFIG_DIR` and `FLOWFORGE_STATE_DIR` still override the user defaults.
+
+Update the pipx install with `pipx upgrade flowforge-cli`. From a local checkout
+you can instead use `pipx install .`. The source launcher `./flowforge`, explicit
+`flowforge ui`, and the advanced `flowforge project add` syntax remain available.
+
+## Try the terminal UI from a checkout
 
 You need Python 3.10+ on a Unix-like system. Install the optional UI dependencies
 from the repository root:

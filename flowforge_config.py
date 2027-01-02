@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
+import stat
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from flowforge_models import StepConfig
+from flowforge_resources import DEFAULT_WORKFLOW
 
 INSTALL_DIR = Path(__file__).resolve().parent
 IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -137,7 +142,7 @@ class RuntimeContext:
         if path.exists():
             return path
         if name == "default":
-            return INSTALL_DIR / "steps.json"
+            return DEFAULT_WORKFLOW
         raise ValueError(f"Workflow not found: {name} ({path})")
 
     def steps(self, task: dict | None = None) -> list[StepConfig]:
@@ -399,11 +404,33 @@ def list_projects(root: Path | None = None) -> list[dict]:
     ]
 
 
+@contextmanager
+def _registration_lock(path: Path) -> Iterator[None]:
+    """Lock a registry entry without following a symlink at the lock pathname."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_name(path.name + ".mutation.lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"Invalid registry lock: {lock}")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def add_project(name: str, values: dict, root: Path | None = None) -> Path:
-    from flowforge_storage import atomic_json, file_transaction
+    identifier(name)
 
     root = root or config_home()
-    path = root / "projects" / f"{identifier(name)}.json"
+    with _registration_lock((root / "projects").resolve() / ".registry"):
+        return _write_registration(name, values, root)
+
+
+def _write_registration(name: str, values: dict, root: Path) -> Path:
+    from flowforge_storage import atomic_json
+
+    path = (root / "projects").resolve() / f"{identifier(name)}.json"
     raw = {
         "id": name,
         **{
@@ -412,11 +439,83 @@ def add_project(name: str, values: dict, root: Path | None = None) -> Path:
             if v is not None
         },
     }
-    with file_transaction(path):
-        if path.exists():
+    with _registration_lock(path):
+        if path.exists() or path.is_symlink():
             raise ValueError(f"Project already registered: {name}")
         atomic_json(path, raw)
     return path
+
+
+def add_current_project(name: str | None, tasks_dir: Path | None) -> Path:
+    """Register cwd without importing workspace configuration or launching anything."""
+    workspace = Path.cwd().resolve()
+    if name is None:
+        name = re.sub(r"[^A-Za-z0-9_-]+", "-", workspace.name).strip("-")
+        if not name:
+            raise ValueError("Directory has no usable project identifier; supply --name")
+    identifier(name)
+    root = config_home()
+    state = state_home() / name
+    registry = (root / "projects").resolve()
+    if (
+        root.is_relative_to(workspace)
+        or registry.is_relative_to(workspace)
+        or state.resolve().is_relative_to(workspace)
+    ):
+        raise ValueError("Choose config and state directories outside the project workspace")
+    if tasks_dir is not None:
+        tasks_dir = tasks_dir.expanduser().resolve(strict=True)
+        if not tasks_dir.is_dir():
+            raise ValueError("--tasks-dir must be an existing directory")
+    with _registration_lock(registry / ".registry"):
+        # Unlike glob(), iterdir() propagates a registry access failure.
+        for path in sorted(registry.iterdir()):
+            if path.suffix != ".json":
+                continue
+            if path.stem == name:
+                raise ValueError(f"Project already registered: {name}")
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"Cannot safely inspect non-regular registration: {path}")
+            try:
+                raw = read_object(path)
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"Invalid registration: {path}") from exc
+            existing = raw.get("workspace")
+            if existing is None:
+                existing = central_defaults(root).get("workspace")
+            if existing and absolute(str(existing), path.parent) == workspace:
+                raise ValueError(f"Workspace already registered as {path.stem}")
+        if state.exists() or state.is_symlink():
+            raise ValueError(f"Project state already exists for {name}; choose another --name")
+        queue = state / "tasks.jsonl"
+        values = {
+            "workspace": workspace,
+            "tasks_dir": tasks_dir or state / "tasks",
+            "tasks_file": queue,
+            "source_mode": "directory",
+        }
+        if tasks_dir is not None:
+            return _write_registration(name, values, root)
+        # A new empty queue can be inspected immediately, without a sync or run.
+        # Claim only new state: never truncate an existing queue or adopt stale tasks.
+        with ExitStack() as rollback:
+            state.mkdir(parents=True, mode=0o700)
+            rollback.callback(state.rmdir)
+            (state / "tasks").mkdir(mode=0o700)
+            rollback.callback((state / "tasks").rmdir)
+            queue.touch(mode=0o600, exist_ok=False)
+            rollback.callback(queue.unlink)
+            try:
+                path = _write_registration(name, values, root)
+            except OSError:
+                # The atomic replace may have succeeded before fsync failed.
+                # Never remove the files needed by a published registration.
+                registration = registry / f"{name}.json"
+                if registration.exists() or registration.is_symlink():
+                    rollback.pop_all()
+                raise
+            rollback.pop_all()
+            return path
 
 
 def save_project_steps(context: RuntimeContext, steps: list[StepConfig]) -> RuntimeContext:

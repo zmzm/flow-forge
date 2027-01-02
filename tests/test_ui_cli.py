@@ -98,11 +98,11 @@ class UIEntryTests(ProjectCase):
             self.assertEqual(code, 2)
             self.assertTrue(errors.getvalue())
 
-    def test_ui_rejects_json_and_bare_cli_stays_usage_error(self):
-        for argv in (["ui", "--json"], []):
-            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
-                cli.main(argv)
-            self.assertEqual(exc.exception.code, 2)
+    def test_ui_rejects_json_and_bare_cli_opens_projects(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+            cli.main(["ui", "--json"])
+        self.assertEqual(exc.exception.code, 2)
+        self.assertEqual(self.launch([]), (None, True))
         result = self.invoke("project", "list")
         self.assertEqual(result["command"], "project")
         self.assertEqual(result["projects"][0]["id"], "one")
